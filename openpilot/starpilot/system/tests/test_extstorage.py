@@ -398,3 +398,27 @@ def test_pruning_deletes_segments_away_from_events_first(dirs, monkeypatch):
   assert mirror.prune(10)
   # 3 and 4 go first (no event nearby), then 0, the earliest of those next to the event
   assert sorted(p.name for p in (root / 'realdata').iterdir()) == [SEG.format(1), SEG.format(2)]
+
+
+def test_the_drive_is_found_among_usb_disks_without_udev(tmp_path, monkeypatch):
+  devices = tmp_path / 'devices'
+  sys_block = tmp_path / 'class_block'
+  sys_block.mkdir()
+  for name, parent in (('sda12', 'platform/ufs/host0'), ('sdg', 'platform/xhci/usb4/4-1'), ('sdg1', 'platform/xhci/usb4/4-1/sdg')):
+    (devices / parent / name).mkdir(parents=True)
+    (sys_block / name).symlink_to(devices / parent / name)
+  runs = []
+
+  def blkid(*args, timeout=15):
+    runs.append(args)
+    out = 'DEVNAME=/dev/sdg\nPTTYPE=gpt\n\n' + 'DEVNAME=/dev/sdg1\nLABEL=commafour\nUUID=u\nTYPE=ext4\n'
+    return extstorage.subprocess.CompletedProcess(args, 0, out, '')
+
+  drive = extstorage.Drive(sys_block=sys_block, by_label=tmp_path / 'no-udev')
+  monkeypatch.setattr(drive, '_run', blkid)
+  assert drive.usb_devices() == ('/dev/sdg', '/dev/sdg1')
+  assert drive.device() == '/dev/sdg1' and drive.count() == 1
+  assert drive.device() == '/dev/sdg1' and len(runs) == 1  # no new USB devices, no new probe
+  for name in ('sdg', 'sdg1'):
+    (sys_block / name).unlink()
+  assert drive.device() is None and len(runs) == 1

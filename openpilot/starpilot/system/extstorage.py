@@ -39,6 +39,7 @@ MOUNT = Path('/data/commafour')
 STATUS_PATH = Path('/dev/shm/starpilot-extstorage.json')
 EJECT_PATH = Path('/dev/shm/starpilot-extstorage-eject')
 BY_LABEL = Path('/dev/disk/by-label')
+SYS_BLOCK = Path('/sys/class/block')
 
 FILESYSTEMS = frozenset({'ext4', 'ext3'})
 MIN_FREE_PCT = 10
@@ -411,19 +412,51 @@ class Mirror:
 
 
 class Drive:
-  """The USB drive found by its file system label and mounted at mount."""
+  """The USB drive found by its file system label and mounted at mount. Only USB disks are considered."""
 
-  def __init__(self, label: str = LABEL, mount: Path = MOUNT):
+  def __init__(self, label: str = LABEL, mount: Path = MOUNT, sys_block: Path = SYS_BLOCK, by_label: Path = BY_LABEL):
     self.label = label
     self.mount = mount
+    self.sys_block = sys_block
+    self.by_label = by_label
+    self._probed: tuple[tuple[str, ...], list[str]] = ((), [])  # USB block devices -> those with our label
 
   @staticmethod
   def _run(*args: str, timeout: float = 15) -> subprocess.CompletedProcess:
     return subprocess.run(['sudo', '-n', *args], capture_output=True, text=True, timeout=timeout)
 
+  def usb_devices(self) -> tuple[str, ...]:
+    """USB-attached disks and partitions, from sysfs (cheap; the comma runs no udev, so no by-label links)."""
+    try:
+      names = [e.name for e in os.scandir(self.sys_block)
+               if e.name.startswith('sd') and '/usb' in os.path.realpath(e.path)]
+    except OSError:
+      return ()
+    return tuple(sorted(f'/dev/{name}' for name in names))
+
+  def labeled(self) -> list[str]:
+    """Devices with our label; blkid runs only when the set of USB devices changes."""
+    usb = self.usb_devices()
+    if usb != self._probed[0]:
+      found = []
+      if usb:
+        try:
+          out = self._run('blkid', '-c', '/dev/null', '-o', 'export', *usb).stdout
+        except subprocess.TimeoutExpired:
+          return []  # probe again next pass
+        for block in out.split('\n\n'):
+          values = dict(line.split('=', 1) for line in block.splitlines() if '=' in line)
+          if values.get('LABEL') == self.label and values.get('DEVNAME'):
+            found.append(values['DEVNAME'])
+      self._probed = (usb, found)
+    return self._probed[1]
+
   def device(self) -> str | None:
-    link = BY_LABEL / self.label  # maintained by udev, so this is cheap enough to check every pass
-    return os.path.realpath(link) if link.exists() else None
+    link = self.by_label / self.label
+    if link.exists():  # where udev runs
+      return os.path.realpath(link)
+    found = self.labeled()
+    return found[0] if found else None
 
   def probe(self, dev: str) -> tuple[str, str]:
     out = self._run('blkid', '-c', '/dev/null', '-o', 'export', dev).stdout
@@ -431,8 +464,7 @@ class Drive:
     return values.get('TYPE', ''), values.get('UUID', '')
 
   def count(self) -> int:
-    out = self._run('blkid', '-c', '/dev/null', '-t', f'LABEL={self.label}', '-o', 'device').stdout
-    return len(out.split())
+    return len(self.labeled())
 
   def mounted(self) -> bool:
     return mounted(self.mount)
