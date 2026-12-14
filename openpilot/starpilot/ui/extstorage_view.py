@@ -25,16 +25,43 @@ class DriveView:
   space: str = ''
   last_copy: str = ''
   warnings: tuple[str, ...] = ()
+  speed: str = ''   # "36 MB/s" while copying
+  eta: str = ''     # "26 min left" while copying
+  link: str = ''    # "usb 5 Gbps" while a drive is plugged in
 
 
 def size(n: float | int | None) -> str:
   if n is None:
     return ''
-  for unit, scale in (('tb', 1e12), ('gb', 1e9), ('mb', 1e6)):
+  for unit, scale in (('TB', 1e12), ('GB', 1e9), ('MB', 1e6)):
     if n >= scale:
       value = n / scale
       return f'{value:.0f} {unit}' if value >= 10 else f'{value:.1f} {unit}'
-  return f'{n / 1e3:.0f} kb'
+  return f'{n / 1e3:.0f} KB'
+
+
+def speed(bps: float | int | None) -> str:
+  return f'{size(bps)}/s' if bps else ''
+
+
+def time_left(seconds: float | int | None) -> str:
+  if seconds is None:
+    return ''
+  if seconds < 60:
+    return 'under a minute left'
+  minutes = int(round(seconds / 60))
+  if minutes < 60:
+    return f'{minutes} min left'
+  hours, minutes = divmod(minutes, 60)
+  return f'{hours} h {minutes} min left' if minutes else f'{hours} h left'
+
+
+def link(mbps: int | None) -> str:
+  if not mbps:
+    return ''
+  if mbps < 1000:
+    return f'usb 2, {mbps} Mbps'
+  return f'usb {mbps / 1000:g} Gbps'
 
 
 def ago(seconds: float) -> str:
@@ -51,9 +78,11 @@ def _plural(n: int, word: str) -> str:
   return f'{n} {word}' + ('' if n == 1 else 's')
 
 
+# Short enough for two lines of a compact card.
 WARNING_TEXT = {
-  'disconnecting': 'keeps disconnecting. it may need more power than the port gives',
-  'duplicate_label': f'more than one drive is labeled {LABEL}',
+  'disconnecting': 'keeps disconnecting. it may need more power',
+  'duplicate_label': f'two drives are labeled {LABEL}',
+  'slow_link': 'usb 2 link. use a usb 3 cable or port',
 }
 
 
@@ -74,11 +103,15 @@ def describe(status: dict | None, now: float) -> DriveView:
   last_copy = ago(max(0.0, now - float(last))) if last is not None else ''
   warnings = tuple(WARNING_TEXT[w] for w in status.get('warnings') or () if w in WARNING_TEXT)
   can_eject = mounted and state not in ('ejected', 'ejecting')
+  copying = state == 'copying'
+  rate = speed(status.get('rate_bps')) if copying else ''
+  eta = time_left(status.get('eta_s')) if copying else ''
+  usb = link(status.get('link_mbps'))
 
   def view(tone: str, title: str, detail: str = '') -> DriveView:
     if warnings and tone in (OK, BUSY):
       tone = WARN
-    return DriveView(tone, title, detail, safe, can_eject, space, last_copy, warnings)
+    return DriveView(tone, title, detail, safe, can_eject, space, last_copy, warnings, rate, eta, usb)
 
   if state == 'no_drive':
     return DriveView(NONE, 'no drive', f'plug in an ext4 ssd labeled {LABEL}')

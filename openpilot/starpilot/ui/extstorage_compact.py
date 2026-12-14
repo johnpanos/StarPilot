@@ -66,15 +66,28 @@ class ExternalDriveCompact:
     self.status = status or shared()
 
   def entry_button(self) -> BigButton:
-    button = LiveBigButton(lambda: ('external drive', self.status.view().title))
+    def entry() -> tuple[str, str]:
+      view = self.status.view()
+      return 'external drive', f'{view.title}, {view.eta}' if view.eta else view.title
+    button = LiveBigButton(entry)
     button.set_click_callback(self.open)
     return button
 
   def cards(self) -> list:
     def status() -> tuple[str, str]:
       view = self.status.view()
-      detail = '. '.join([view.detail, *view.warnings]) if view.warnings else view.detail
-      return view.title, detail
+      # A warning matters more than the detail; the time left is also on the speed card and the menu entry.
+      return view.title, view.warnings[0] if view.warnings else view.detail
+
+    def speed() -> tuple[str, str]:
+      view = self.status.view()
+      if view.speed:
+        now = f'{view.speed}, {view.eta}' if view.eta else view.speed
+      elif view.title == 'copying':
+        now = 'measuring'
+      else:
+        now = 'not copying'
+      return 'speed', f'{now}\n{view.link} link' if view.link else now
 
     def space() -> tuple[str, str]:
       return 'space', self.status.view().space or 'shown while the drive is mounted'
@@ -82,7 +95,8 @@ class ExternalDriveCompact:
     def last() -> tuple[str, str]:
       return 'last copy', self.status.view().last_copy or 'none since startup'
 
-    return [LiveGreyBigButton(status), EjectButton(self.status), LiveGreyBigButton(space), LiveGreyBigButton(last)]
+    return [LiveGreyBigButton(status), EjectButton(self.status), LiveGreyBigButton(speed), LiveGreyBigButton(space),
+            LiveGreyBigButton(last)]
 
   def open(self) -> None:
     page = NavScroller()

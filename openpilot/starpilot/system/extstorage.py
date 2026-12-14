@@ -50,6 +50,9 @@ BACKLOG_PAUSE_ONROAD_S = 0.25  # between backlog passes while driving; parked th
 STALE_S = 30.0                  # a segment with lock files but no growth for this long was abandoned by loggerd
 COPY_BUDGET = 32 * 1024 * 1024  # bytes copied per pass, so a backlog never delays status updates or shutdown
 LOW_BATTERY_MARGIN_MV = 200     # stop copying this far above the parked shutdown cutoff
+RATE_WINDOW_S = 15.0           # copy rate is measured over this long
+RATE_MIN_SPAN_S = 3.0          # and only reported once it covers this much
+FAST_LINK_MBPS = 5000          # below this the drive is on a USB 2 link
 FLAP_WINDOW_S = 600.0
 FLAP_COUNT = 3                  # removals within FLAP_WINDOW_S that suggest the port can't power the drive
 VOLTAGE_TAU_S = 45.0
@@ -521,6 +524,17 @@ class Drive:
       self._probed = (usb, found)
     return self._probed[1]
 
+  def link_mbps(self, dev: str) -> int | None:
+    """Negotiated USB speed of the device holding dev, from sysfs (480 = USB 2, 5000 = USB 3, ...)."""
+    path = Path(os.path.realpath(self.sys_block / Path(dev).name))
+    for parent in (path, *path.parents):
+      if (parent / 'speed').is_file() and (parent / 'idVendor').is_file():
+        try:
+          return int(float((parent / 'speed').read_text().strip()))
+        except (OSError, ValueError):
+          return None
+    return None
+
   def device(self) -> str | None:
     link = self.by_label / self.label
     if link.exists():  # where udev runs
@@ -602,6 +616,9 @@ class Service:
     self.removals: deque[float] = deque(maxlen=FLAP_COUNT)
     self.mounted_dev: int | None = None
     self.last_copy: float | None = None
+    self.link_mbps: int | None = None
+    self._copied_total = 0
+    self._rate_samples: deque[tuple[float, int]] = deque()  # (time, total bytes copied) over RATE_WINDOW_S
     self.space: tuple[int, int] | None = None  # free, total bytes
     self.progress = Progress()
     self.state = 'no_drive'
@@ -647,6 +664,7 @@ class Service:
     if ok:
       self.mounted_dev = None
       self.progress = Progress()
+      self._rate_samples.clear()
     return ok
 
   def _update_space(self) -> None:
@@ -688,6 +706,7 @@ class Service:
       self.uuid = uuid
       self.duplicate = self.drive.count() > 1
       self.space = None
+      self.link_mbps = self.drive.link_mbps(dev)
 
     if self.fstype not in FILESYSTEMS:
       self._set('wrong_fs', f'Format the drive as ext4 (it is {self.fstype or "unformatted"})')
@@ -729,6 +748,7 @@ class Service:
     full = False
     try:
       self.progress = self.mirror.step()
+      self._sample_rate(now, self.progress.copied_bytes)
       if self.progress.completed:
         self.last_copy = self.clock()  # monotonic, like the status timestamp
       full = not self.mirror.prune()
@@ -755,6 +775,23 @@ class Service:
       self._set('up_to_date')
     return self.status()
 
+  def _sample_rate(self, now: float, copied: int) -> None:
+    self._copied_total += copied
+    self._rate_samples.append((now, self._copied_total))
+    while len(self._rate_samples) > 2 and now - self._rate_samples[1][0] >= RATE_WINDOW_S:
+      self._rate_samples.popleft()
+
+  def rate(self) -> float | None:
+    """Bytes per second over the last RATE_WINDOW_S while copying; None until there is enough to tell."""
+    if self.state != 'copying' or len(self._rate_samples) < 2:
+      return None
+    (t0, b0), (t1, b1) = self._rate_samples[0], self._rate_samples[-1]
+    return (b1 - b0) / (t1 - t0) if t1 - t0 >= RATE_MIN_SPAN_S else None
+
+  def eta(self) -> float | None:
+    rate = self.rate()
+    return self.progress.behind_bytes / rate if rate and self.progress.pending else None
+
   def busy(self) -> bool:
     return self.state in ('copying', 'up_to_date') and (bool(self.progress.pending) or self.progress.active is not None)
 
@@ -775,7 +812,10 @@ class Service:
       warnings.append('duplicate_label')
     if len(self.removals) >= FLAP_COUNT and self.clock() - self.removals[0] < FLAP_WINDOW_S:
       warnings.append('disconnecting')
+    if self.present and self.link_mbps is not None and self.link_mbps < FAST_LINK_MBPS:
+      warnings.append('slow_link')
     mounted = self.mounted_dev is not None
+    rate, eta = self.rate(), self.eta()
     return {
       'version': 1,
       'monotonic': self.clock(),
@@ -789,6 +829,9 @@ class Service:
       'free_bytes': self.space[0] if self.space else None,
       'total_bytes': self.space[1] if self.space else None,
       'last_copy': self.last_copy,
+      'rate_bps': round(rate) if rate is not None else None,
+      'eta_s': round(eta) if eta is not None else None,
+      'link_mbps': self.link_mbps if self.present else None,
       'warnings': warnings,
     }
 

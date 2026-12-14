@@ -16,8 +16,8 @@ def test_no_status_means_unknown_and_never_safe():
 
 def test_copying_shows_what_is_left_and_can_eject():
   view = describe(status('copying', pending_segments=3, behind_bytes=410e6), 100)
-  assert (view.tone, view.title, view.detail) == (v.BUSY, 'copying', '3 segments left, 410 mb')
-  assert view.can_eject and not view.safe and view.space == '812 gb free of 931 gb'
+  assert (view.tone, view.title, view.detail) == (v.BUSY, 'copying', '3 segments left, 410 MB')
+  assert view.can_eject and not view.safe and view.space == '812 GB free of 931 GB'
 
 
 def test_streaming_while_driving_is_up_to_date():
@@ -50,7 +50,25 @@ def test_last_copy_is_relative_to_the_status_clock():
 
 
 def test_sizes():
-  assert v.size(931e9) == '931 gb' and v.size(1.5e12) == '1.5 tb' and v.size(4.2e9) == '4.2 gb' and v.size(None) == ''
+  assert v.size(931e9) == '931 GB' and v.size(1.5e12) == '1.5 TB' and v.size(4.2e9) == '4.2 GB' and v.size(None) == ''
+
+
+def test_speed_time_left_and_link():
+  view = describe(status('copying', pending_segments=600, behind_bytes=57e9, rate_bps=36e6, eta_s=1583, link_mbps=5000), 100)
+  assert (view.speed, view.eta, view.link) == ('36 MB/s', '26 min left', 'usb 5 Gbps')
+  assert describe(status('copying', rate_bps=1.2e9, eta_s=8000), 100).speed == '1.2 GB/s'
+  assert v.time_left(8000) == '2 h 13 min left' and v.time_left(7200) == '2 h left' and v.time_left(30) == 'under a minute left'
+  assert v.link(480) == 'usb 2, 480 Mbps' and v.link(10000) == 'usb 10 Gbps' and v.link(None) == ''
+
+
+def test_speed_and_time_left_only_show_while_copying():
+  view = describe(status('up_to_date', rate_bps=36e6, eta_s=100, link_mbps=5000), 100)
+  assert view.speed == '' and view.eta == '' and view.link == 'usb 5 Gbps'
+
+
+def test_a_usb_2_link_is_a_warning():
+  view = describe(status('up_to_date', link_mbps=480, warnings=['slow_link']), 100)
+  assert view.tone == v.WARN and 'usb 2 link' in view.warnings[0]
 
 
 def test_status_is_read_at_most_every_half_second_and_after_eject(monkeypatch):

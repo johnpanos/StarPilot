@@ -209,6 +209,9 @@ class FakeDrive:
   def count(self):
     return 1
 
+  def link_mbps(self, dev):
+    return 5000
+
   def mounted(self):
     return self.is_mounted
 
@@ -443,3 +446,42 @@ def test_a_backlog_is_listed_once_and_copied_without_pausing_when_parked(service
   while svc.state == 'copying':
     svc.tick(Inputs())
   assert svc.pause() >= 1.0
+
+
+def test_rate_and_time_left_are_measured_over_recent_passes(service, monkeypatch):
+  svc, drive, src = service
+  for i in range(20):
+    record(src, SEG.format(i), {'rlog.zst': b'x' * 100}, locked=False)
+  monkeypatch.setattr(Mirror.step, '__defaults__', (150,))  # 150 bytes a pass, one pass a second
+  rates = []
+  for _ in range(8):
+    status = svc.tick(Inputs())
+    rates.append(status['rate_bps'])
+    svc.clock.t += 1
+  assert rates[:3] == [None, None, None]  # under RATE_MIN_SPAN_S of history
+  assert rates[-1] == 150
+  assert status['eta_s'] == round(status['behind_bytes'] / 150)
+  while svc.state == 'copying':
+    svc.tick(Inputs())
+    svc.clock.t += 1
+  assert svc.status()['rate_bps'] is None and svc.status()['eta_s'] is None  # only while copying
+
+
+def test_the_usb_link_speed_comes_from_the_usb_device_in_sysfs(tmp_path):
+  usb = tmp_path / 'devices' / 'usb4' / '4-1'
+  disk = usb / '4-1:1.0' / 'host1' / 'block' / 'sdg'
+  (disk / 'sdg1').mkdir(parents=True)
+  (usb / 'speed').write_text('5000\n')
+  (usb / 'idVendor').write_text('0bda\n')
+  sys_block = tmp_path / 'class_block'
+  sys_block.mkdir()
+  (sys_block / 'sdg1').symlink_to(disk / 'sdg1')
+  drive = extstorage.Drive(sys_block=sys_block)
+  assert drive.link_mbps('/dev/sdg1') == 5000
+  assert drive.link_mbps('/dev/missing') is None
+
+
+def test_a_usb_2_link_is_flagged(service):
+  svc, drive, src = service
+  drive.link_mbps = lambda dev: 480
+  assert 'slow_link' in svc.tick(Inputs(onroad=True))['warnings']
