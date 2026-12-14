@@ -3,7 +3,9 @@
 Files loggerd is still writing are streamed: each pass appends whatever a source file grew by onto the
 drive's copy, so the drive trails the recording by a few seconds. A segment is assembled on the drive
 as <segment>.partial and renamed to its real name only when every file is complete and flushed, so a
-cut-off copy never looks finished; leftover .partial directories are deleted at the next mount.
+cut-off copy never looks finished; leftover .partial directories are deleted at the next mount. Before
+the rename every file's SHA-256 is compared with the source's and the sums are written to the segment's
+SHA256SUMS. Every step can be interrupted and redone: a restart at any point converges on the same drive.
 
 Copied segment names are appended to synced.txt on the drive. A listed segment is never copied again,
 even after it is pruned. The event marker's journal is mirrored, append-only, to events.jsonl on the
@@ -21,6 +23,7 @@ from collections import deque
 from collections.abc import Callable
 import ctypes
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -43,6 +46,7 @@ SYS_BLOCK = Path('/sys/class/block')
 
 FILESYSTEMS = frozenset({'ext4', 'ext3'})
 MIN_FREE_PCT = 10
+BACKLOG_PAUSE_ONROAD_S = 0.25  # between backlog passes while driving; parked there is no pause
 STALE_S = 30.0                  # a segment with lock files but no growth for this long was abandoned by loggerd
 COPY_BUDGET = 32 * 1024 * 1024  # bytes copied per pass, so a backlog never delays status updates or shutdown
 LOW_BATTERY_MARGIN_MV = 200     # stop copying this far above the parked shutdown cutoff
@@ -50,6 +54,8 @@ FLAP_WINDOW_S = 600.0
 FLAP_COUNT = 3                  # removals within FLAP_WINDOW_S that suggest the port can't power the drive
 VOLTAGE_TAU_S = 45.0
 STOCK_CUTOFF_MV = 11800
+MAX_VERIFY_FAILURES = 3        # a segment whose copy fails its checksum this often is skipped until restart
+SUMS_NAME = 'SHA256SUMS'        # per segment on the drive, `sha256sum -c` format
 PRESERVE_ATTR = 'user.preserve'
 PRESERVE_VALUE = b'1'
 
@@ -67,6 +73,26 @@ def log(what: str, **kwargs) -> None:
 
 class DriveGone(Exception):
   """The mount point no longer holds the drive we mounted; writing would land on internal storage."""
+
+
+class CopyMismatch(Exception):
+  """A finished copy's checksum differs from the source's."""
+
+
+def sha256(path: Path) -> str:
+  h = hashlib.sha256()
+  with open(path, 'rb') as f:
+    while chunk := f.read(1 << 20):
+      h.update(chunk)
+  return h.hexdigest()
+
+
+def _fsync_path(path: Path, flags: int = os.O_RDONLY) -> None:
+  fd = os.open(path, flags)
+  try:
+    os.fsync(fd)
+  finally:
+    os.close(fd)
 
 
 @dataclass
@@ -123,7 +149,7 @@ class Mirror:
     self.events_src = src.parent / EVENTS_NAME
     self.events_dst = root / 'events.jsonl'
     self.events_state_path = root / 'events.offset'
-    self._events_state: dict[str, int] = {'ino': 0, 'offset': 0}
+    self._events_state: dict[str, int] = {'ino': 0, 'offset': 0, 'dst': 0}
     self._keep: tuple[int, set[str]] = (-1, set())
     self.guard = guard
     self.clock = clock
@@ -131,6 +157,8 @@ class Mirror:
     self._synced_set: set[str] = set()
     self._streams: dict[tuple[str, str], _Stream] = {}
     self._growth: dict[str, tuple[int, float]] = {}  # segment -> (total source bytes, when it last changed)
+    self._sizes: dict[str, int] = {}  # finished segment (no lock files) -> total bytes; they never change
+    self._failures: dict[str, int] = {}  # segment -> checksum mismatches
 
   # --- drive bookkeeping
 
@@ -143,14 +171,31 @@ class Mirror:
     self._check()
     self.dst.mkdir(parents=True, exist_ok=True)
     self.synced_path.touch()
-    self.synced = [line for line in self.synced_path.read_text().splitlines() if line]
+    raw = self.synced_path.read_bytes()
+    if raw and not raw.endswith(b'\n'):
+      # Torn by a crash mid-append. Drop the torn line rather than trust it: cut short, "...--12" could read
+      # as "...--1". That segment is simply copied again.
+      os.truncate(self.synced_path, raw.rfind(b'\n') + 1)
+      _fsync_path(self.synced_path)
+    self.synced = [line for line in self.synced_path.read_text().splitlines() if legacy_segment(line)]
     self._synced_set = set(self.synced)
     self._streams.clear()
+    dst_size = self.events_dst.stat().st_size if self.events_dst.exists() else 0
     try:
       state = json.loads(self.events_state_path.read_text())
-      self._events_state = {'ino': int(state['ino']), 'offset': int(state['offset'])}
+      # A state saved before 'dst' existed vouches for the whole file as it is.
+      self._events_state = {'ino': int(state['ino']), 'offset': int(state['offset']), 'dst': int(state.get('dst', dst_size))}
+    except FileNotFoundError:
+      # No state yet: anything in the file is a first append that was interrupted. Save the starting point
+      # before any append, so there always is one.
+      self._events_state = {'ino': 0, 'offset': 0, 'dst': 0}
     except (OSError, ValueError, KeyError, TypeError):
-      self._events_state = {'ino': 0, 'offset': 0}
+      self._events_state = {'ino': 0, 'offset': 0, 'dst': dst_size}  # unreadable: keep what is there
+    if dst_size > self._events_state['dst']:  # appended, then interrupted before the offset was saved: redo it
+      os.truncate(self.events_dst, self._events_state['dst'])
+    elif dst_size < self._events_state['dst']:  # edited by hand: keep what is there
+      self._events_state['dst'] = dst_size
+    self._save_events_state(self._events_state)
     for entry in os.scandir(self.dst):
       if entry.name.endswith('.partial') and entry.is_dir(follow_symlinks=False):
         shutil.rmtree(entry.path, ignore_errors=True)
@@ -173,7 +218,8 @@ class Mirror:
   def unsynced(self) -> list[str]:
     try:
       names = [e.name for e in os.scandir(self.src)
-               if legacy_segment(e.name) and e.name not in self._synced_set and e.is_dir(follow_symlinks=False)]
+               if legacy_segment(e.name) and e.name not in self._synced_set and e.is_dir(follow_symlinks=False) and
+               self._failures.get(e.name, 0) < MAX_VERIFY_FAILURES]
     except FileNotFoundError:
       return []
     return sorted(names, key=_sort_key)
@@ -200,7 +246,7 @@ class Mirror:
       return
     state = self._events_state
     if st.st_ino != state['ino'] or st.st_size < state['offset']:
-      state = {'ino': st.st_ino, 'offset': 0}
+      state = {**state, 'ino': st.st_ino, 'offset': 0}
     if st.st_size > state['offset']:
       with open(self.events_src, 'rb') as f:
         f.seek(state['offset'])
@@ -212,13 +258,19 @@ class Mirror:
           out.write(data)
           out.flush()
           os.fsync(out.fileno())
-        state = {'ino': state['ino'], 'offset': state['offset'] + len(data)}
+        state = {'ino': state['ino'], 'offset': state['offset'] + len(data), 'dst': state['dst'] + len(data)}
     if state != self._events_state:
-      self._check()
-      tmp = self.events_state_path.with_name('events.offset.tmp')
-      tmp.write_text(json.dumps(state))
-      os.replace(tmp, self.events_state_path)
-      self._events_state = state
+      self._save_events_state(state)
+
+  def _save_events_state(self, state: dict[str, int]) -> None:
+    self._check()
+    tmp = self.events_state_path.with_name('events.offset.tmp')
+    with open(tmp, 'w') as f:
+      f.write(json.dumps(state))
+      f.flush()
+      os.fsync(f.fileno())
+    os.replace(tmp, self.events_state_path)
+    self._events_state = state
 
   def keep(self) -> set[str]:
     """Segments with an event in them or next to them, from the drive's journal."""
@@ -296,12 +348,18 @@ class Mirror:
   def _finish(self, name: str, files: dict[str, os.stat_result], out_dir: Path) -> None:
     for extra in set(os.listdir(out_dir)) - set(files):
       os.unlink(out_dir / extra)
-    for file in files:
-      fd = os.open(out_dir / file, os.O_RDONLY)
-      try:
-        os.fsync(fd)
-      finally:
-        os.close(fd)
+    sums = []
+    for file in sorted(files):
+      _fsync_path(out_dir / file)
+      digest = sha256(out_dir / file)
+      if digest != sha256(self.src / name / file):
+        raise CopyMismatch(f'{name}/{file}')
+      sums.append(f'{digest}  {file}\n')
+    self._check()
+    with open(out_dir / SUMS_NAME, 'w') as f:
+      f.writelines(sums)
+      f.flush()
+      os.fsync(f.fileno())
     final = self.dst / name
     self._check()
     if final.exists():
@@ -312,21 +370,19 @@ class Mirror:
         os.setxattr(final, PRESERVE_ATTR, PRESERVE_VALUE)
       except OSError:
         pass
-    dir_fd = os.open(self.dst, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-      os.fsync(dir_fd)
-    finally:
-      os.close(dir_fd)
+    _fsync_path(self.dst, os.O_RDONLY | os.O_DIRECTORY)
     self._mark_synced(name)
     for key in [k for k in self._streams if k[0] == name]:
       del self._streams[key]
     self._growth.pop(name, None)
+    self._sizes.pop(name, None)
 
   def _abandon(self, name: str) -> None:
     shutil.rmtree(self.dst / f'{name}.partial', ignore_errors=True)
     for key in [k for k in self._streams if k[0] == name]:
       del self._streams[key]
     self._growth.pop(name, None)
+    self._sizes.pop(name, None)
 
   def step(self, budget: int = COPY_BUDGET) -> Progress:
     """Copy up to budget bytes, oldest segment first, and finish every segment that is complete."""
@@ -337,7 +393,12 @@ class Mirror:
     for name in {seg for seg, _ in self._streams} - set(names):  # deleted from the comma since the last pass
       self._abandon(name)
       progress.lost.append(name)
+    started = {seg for seg, _ in self._streams}
     for name in names:
+      if progress.copied_bytes >= budget and name in self._sizes and name not in started:
+        progress.pending.append(name)  # out of budget and known: count it without listing it again
+        progress.behind_bytes += self._sizes[name]
+        continue
       seg = self.src / name
       try:
         files, locked = self._source_files(seg)
@@ -345,6 +406,8 @@ class Mirror:
         self._abandon(name)
         progress.lost.append(name)
         continue
+      if not locked:
+        self._sizes[name] = sum(st.st_size for st in files.values())
       recording = self._recording(name, files, locked)
       if recording:
         progress.active = name
@@ -378,7 +441,14 @@ class Mirror:
       complete = all((s := self._streams.get((name, f))) is not None and s.inode == st.st_ino and s.copied == st.st_size
                      for f, st in files.items())
       if not recording and complete:
-        self._finish(name, files, out_dir)
+        try:
+          self._finish(name, files, out_dir)
+        except CopyMismatch as e:
+          self._abandon(name)
+          self._failures[name] = self._failures.get(name, 0) + 1
+          log('checksum mismatch, copying again', file=str(e), attempt=self._failures[name])
+          progress.pending.remove(name)
+          continue
         progress.completed.append(name)
         progress.pending.remove(name)
       else:
@@ -536,6 +606,7 @@ class Service:
     self.progress = Progress()
     self.state = 'no_drive'
     self.message = ''
+    self.onroad = False
 
   # --- mounting
 
@@ -594,6 +665,7 @@ class Service:
 
   def tick(self, inputs: Inputs) -> dict:
     now = self.clock()
+    self.onroad = inputs.onroad
     dev = self.drive.device()
     if dev is None:
       if self.present:
@@ -685,6 +757,12 @@ class Service:
 
   def busy(self) -> bool:
     return self.state in ('copying', 'up_to_date') and (bool(self.progress.pending) or self.progress.active is not None)
+
+  def pause(self) -> float:
+    """Seconds until the next pass: none through a parked backlog, a little while driving, else a status beat."""
+    if self.state == 'copying' and self.progress.pending and self.progress.copied_bytes > 0:
+      return BACKLOG_PAUSE_ONROAD_S if self.onroad else 0.0
+    return 1.0 if self.busy() else 2.0
 
   def close(self) -> None:
     """Shutdown: leave partial copies for the next mount to clean up, flush and unmount quickly."""
@@ -793,7 +871,7 @@ def main() -> None:
       log('pass failed', error=repr(e))
       service._set('error', 'Unexpected error, retrying')
       write_status(service.status())
-    stop.wait(1.0 if service.busy() else 2.0)
+    stop.wait(service.pause())
 
   service.close()
   service._set('parked' if service.present else 'no_drive')

@@ -2,6 +2,7 @@
 import errno
 import json
 import os
+import shutil
 from pathlib import Path
 
 import pytest
@@ -82,8 +83,7 @@ def test_a_copied_segment_is_never_copied_again_even_after_pruning(dirs):
   mirror.open()
   record(src, SEG.format(0), {'rlog.zst': b'x'}, locked=False)
   mirror.step()
-  (root / 'realdata' / SEG.format(0) / 'rlog.zst').unlink()
-  (root / 'realdata' / SEG.format(0)).rmdir()
+  shutil.rmtree(root / 'realdata' / SEG.format(0))
 
   again = Mirror(src, root, clock=Clock())
   again.open()
@@ -422,3 +422,24 @@ def test_the_drive_is_found_among_usb_disks_without_udev(tmp_path, monkeypatch):
   for name in ('sdg', 'sdg1'):
     (sys_block / name).unlink()
   assert drive.device() is None and len(runs) == 1
+
+
+def test_a_backlog_is_listed_once_and_copied_without_pausing_when_parked(service, monkeypatch):
+  svc, drive, src = service
+  for i in range(10):
+    record(src, SEG.format(i), {'rlog.zst': b'x' * 100}, locked=False)
+  monkeypatch.setattr(extstorage, 'COPY_BUDGET', 150)
+  monkeypatch.setattr(Mirror.step, '__defaults__', (150,))
+  listed = []
+  real = Mirror._source_files
+  monkeypatch.setattr(Mirror, '_source_files', lambda self, seg: listed.append(seg.name) or real(self, seg))
+  svc.tick(Inputs())
+  assert svc.state == 'copying' and svc.pause() == 0.0
+  first = len(listed)
+  svc.tick(Inputs())
+  assert len(listed) - first <= 2  # only the segments being copied, not the whole backlog again
+  svc.tick(Inputs(onroad=True))
+  assert svc.pause() == extstorage.BACKLOG_PAUSE_ONROAD_S
+  while svc.state == 'copying':
+    svc.tick(Inputs())
+  assert svc.pause() >= 1.0
