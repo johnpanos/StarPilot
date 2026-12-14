@@ -1,10 +1,10 @@
 """Driving health requirements for manager-owned services."""
 
 # Projection and local phone access are optional even when requested.
-# So is copying drives to a USB SSD.
+# So are copying drives to a USB SSD and noting events for it.
 # Their lifecycles remain visible in managerState and their own status.
 # A dead Jetlink owner sends the drive back to the small model.
-ANCILLARY_PROCESSES = frozenset({'starportd', 'galaxy_hotspot', 'jetlinkd', 'netwatchd', 'extstoraged'})
+ANCILLARY_PROCESSES = frozenset({'starportd', 'galaxy_hotspot', 'jetlinkd', 'netwatchd', 'extstoraged', 'eventmarkerd'})
 
 
 def driving_process_failures(processes) -> set[str]:

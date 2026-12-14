@@ -1,5 +1,6 @@
 """The SSD copier streams recordings, never shows a cut copy as finished, and unmounts whenever the drive may be unplugged."""
 import errno
+import json
 import os
 from pathlib import Path
 
@@ -180,7 +181,7 @@ def test_pruning_deletes_the_earliest_copied_and_keeps_bookmarks(dirs, monkeypat
     os.setxattr(root / 'realdata' / SEG.format(0), extstorage.PRESERVE_ATTR, extstorage.PRESERVE_VALUE)
   except OSError:
     pytest.skip('file system without user xattrs')
-  free = iter([5.0, 50.0])
+  free = iter([5.0, 5.0, 50.0])
   monkeypatch.setattr(mirror, 'free_pct', lambda: next(free))
   assert mirror.prune(10)
   assert sorted(p.name for p in (root / 'realdata').iterdir()) == [SEG.format(0), SEG.format(2)]
@@ -344,3 +345,56 @@ def test_mountinfo_parsing_handles_escaped_paths(tmp_path, monkeypatch):
   monkeypatch.setattr('builtins.open', lambda p, *a, **k: real_open(info if p == '/proc/self/mountinfo' else p, *a, **k))
   assert extstorage.mounted(Path('/data/my drive'))
   assert not extstorage.mounted(Path('/data/other'))
+
+
+def journal(src: Path, *segments: str) -> None:
+  with open(src.parent / extstorage.EVENTS_NAME, 'a') as f:
+    for seg in segments:
+      f.write(json.dumps({'type': 'disengage', 'segment': seg}) + '\n')
+
+
+def test_the_event_journal_is_mirrored_append_only_and_survives_rotation(dirs):
+  src, root = dirs
+  mirror = Mirror(src, root, clock=Clock())
+  mirror.open()
+  journal(src, SEG.format(0))
+  assert mirror.events_pending()
+  mirror.step()
+  assert not mirror.events_pending()
+  with open(src.parent / extstorage.EVENTS_NAME, 'a') as f:
+    f.write('{"partial": ')  # still being written: waits for the rest of the line
+  journal(src)
+  mirror.step()
+  assert len((root / 'events.jsonl').read_text().splitlines()) == 1
+
+  (src.parent / extstorage.EVENTS_NAME).rename(src.parent / 'rotated')
+  journal(src, SEG.format(1))
+  again = Mirror(src, root, clock=Clock())
+  again.open()
+  again.step()
+  segments = [json.loads(line)['segment'] for line in (root / 'events.jsonl').read_text().splitlines()]
+  assert segments == [SEG.format(0), SEG.format(1)]
+
+
+def test_parked_with_only_new_events_still_mounts_to_copy_them(service):
+  svc, drive, src = service
+  svc.tick(Inputs())
+  assert svc.tick(Inputs())['state'] == 'parked'
+  journal(src, SEG.format(0))
+  assert svc.tick(Inputs())['state'] == 'up_to_date' and drive.is_mounted
+  assert svc.tick(Inputs())['state'] == 'parked'
+
+
+def test_pruning_deletes_segments_away_from_events_first(dirs, monkeypatch):
+  src, root = dirs
+  mirror = Mirror(src, root, clock=Clock())
+  mirror.open()
+  for i in range(5):
+    record(src, SEG.format(i), {'rlog.zst': b'x'}, locked=False)
+  journal(src, SEG.format(1))
+  mirror.step()
+  free = iter([5.0, 5.0, 5.0, 5.0, 50.0])
+  monkeypatch.setattr(mirror, 'free_pct', lambda: next(free))
+  assert mirror.prune(10)
+  # 3 and 4 go first (no event nearby), then 0, the earliest of those next to the event
+  assert sorted(p.name for p in (root / 'realdata').iterdir()) == [SEG.format(1), SEG.format(2)]

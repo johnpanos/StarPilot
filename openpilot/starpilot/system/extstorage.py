@@ -6,8 +6,9 @@ as <segment>.partial and renamed to its real name only when every file is comple
 cut-off copy never looks finished; leftover .partial directories are deleted at the next mount.
 
 Copied segment names are appended to synced.txt on the drive. A listed segment is never copied again,
-even after it is pruned. When the drive has less than MIN_FREE_PCT free, the segments copied earliest
-are deleted, except bookmarked (preserved) ones.
+even after it is pruned. The event marker's journal is mirrored, append-only, to events.jsonl on the
+drive. When the drive has less than MIN_FREE_PCT free, the segments copied earliest are deleted: first
+those with no event in or next to them, then the rest, never bookmarked (preserved) ones.
 
 Parked, the drive is unmounted as soon as nothing is left to copy, so it can be unplugged with the car
 off. Eject unmounts it until it is unplugged. Copying also stops near the parked low-battery cutoff.
@@ -30,6 +31,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 
+from openpilot.starpilot.system.eventmarker import EVENTS_NAME
 from openpilot.system.loggerd.storage_roots import legacy_segment
 from openpilot.system.loggerd.uploader import get_directory_sort
 
@@ -117,6 +119,11 @@ class Mirror:
     self.root = root
     self.dst = root / 'realdata'
     self.synced_path = root / 'synced.txt'
+    self.events_src = src.parent / EVENTS_NAME
+    self.events_dst = root / 'events.jsonl'
+    self.events_state_path = root / 'events.offset'
+    self._events_state: dict[str, int] = {'ino': 0, 'offset': 0}
+    self._keep: tuple[int, set[str]] = (-1, set())
     self.guard = guard
     self.clock = clock
     self.synced: list[str] = []
@@ -138,6 +145,11 @@ class Mirror:
     self.synced = [line for line in self.synced_path.read_text().splitlines() if line]
     self._synced_set = set(self.synced)
     self._streams.clear()
+    try:
+      state = json.loads(self.events_state_path.read_text())
+      self._events_state = {'ino': int(state['ino']), 'offset': int(state['offset'])}
+    except (OSError, ValueError, KeyError, TypeError):
+      self._events_state = {'ino': 0, 'offset': 0}
     for entry in os.scandir(self.dst):
       if entry.name.endswith('.partial') and entry.is_dir(follow_symlinks=False):
         shutil.rmtree(entry.path, ignore_errors=True)
@@ -166,7 +178,67 @@ class Mirror:
     return sorted(names, key=_sort_key)
 
   def has_work(self) -> bool:
-    return bool(self.unsynced())
+    return bool(self.unsynced()) or self.events_pending()
+
+  # --- event journal
+
+  def _events_source(self) -> os.stat_result | None:
+    try:
+      return os.stat(self.events_src)
+    except FileNotFoundError:
+      return None
+
+  def events_pending(self) -> bool:
+    st = self._events_source()
+    return st is not None and (st.st_ino != self._events_state['ino'] or st.st_size != self._events_state['offset'])
+
+  def sync_events(self) -> None:
+    """Append whole new lines of the comma's journal to the drive's. A rotated journal starts over."""
+    st = self._events_source()
+    if st is None:
+      return
+    state = self._events_state
+    if st.st_ino != state['ino'] or st.st_size < state['offset']:
+      state = {'ino': st.st_ino, 'offset': 0}
+    if st.st_size > state['offset']:
+      with open(self.events_src, 'rb') as f:
+        f.seek(state['offset'])
+        data = f.read(st.st_size - state['offset'])
+      data = data[:data.rfind(b'\n') + 1]  # a line still being written waits for the next pass
+      if data:
+        self._check()
+        with open(self.events_dst, 'ab') as out:
+          out.write(data)
+          out.flush()
+          os.fsync(out.fileno())
+        state = {'ino': state['ino'], 'offset': state['offset'] + len(data)}
+    if state != self._events_state:
+      self._check()
+      tmp = self.events_state_path.with_name('events.offset.tmp')
+      tmp.write_text(json.dumps(state))
+      os.replace(tmp, self.events_state_path)
+      self._events_state = state
+
+  def keep(self) -> set[str]:
+    """Segments with an event in them or next to them, from the drive's journal."""
+    try:
+      size = self.events_dst.stat().st_size
+    except FileNotFoundError:
+      return set()
+    if size == self._keep[0]:
+      return self._keep[1]
+    keep: set[str] = set()
+    with open(self.events_dst) as f:
+      for line in f:
+        try:
+          segment = json.loads(line).get('segment')
+        except (ValueError, AttributeError):
+          continue
+        route, _, num = (segment or '').rpartition('--')
+        if route and num.isdigit():
+          keep.update(f'{route}--{n}' for n in (int(num) - 1, int(num), int(num) + 1) if n >= 0)
+    self._keep = (size, keep)
+    return keep
 
   def _source_files(self, seg: Path) -> tuple[dict[str, os.stat_result], bool]:
     """Regular files of a segment and whether any lock file says loggerd is writing it."""
@@ -259,6 +331,7 @@ class Mirror:
     """Copy up to budget bytes, oldest segment first, and finish every segment that is complete."""
     self._check()
     progress = Progress()
+    self.sync_events()
     names = self.unsynced()
     for name in {seg for seg, _ in self._streams} - set(names):  # deleted from the comma since the last pass
       self._abandon(name)
@@ -320,8 +393,13 @@ class Mirror:
     return 100.0 * st.f_bavail / st.f_blocks if st.f_blocks else 0.0
 
   def prune(self, min_free_pct: float = MIN_FREE_PCT) -> bool:
-    """Delete the earliest-copied segments until min_free_pct is free. False if only bookmarked ones are left."""
-    candidates = iter(self.synced)
+    """Delete the earliest-copied segments until min_free_pct is free, those near events last.
+
+    False if only bookmarked segments are left."""
+    if self.free_pct() >= min_free_pct:
+      return True
+    keep = self.keep()
+    candidates = iter([s for s in self.synced if s not in keep] + [s for s in self.synced if s in keep])
     while self.free_pct() < min_free_pct:
       victim = next((s for s in candidates if (self.dst / s).is_dir() and not _preserved(self.dst / s)), None)
       if victim is None:
@@ -646,8 +724,8 @@ def _cutoff_mv(params) -> float:
 
 
 def main() -> None:
-  import cereal.messaging as messaging
-  from cereal import log as capnp_log
+  import openpilot.cereal.messaging as messaging
+  from openpilot.cereal import log as capnp_log
   from openpilot.common.hardware.hw import Paths
   from openpilot.common.params import Params
 

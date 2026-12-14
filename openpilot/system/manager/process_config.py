@@ -196,6 +196,8 @@ procs = [
                 enabled=COMMA_HARDWARE and not os.environ.get('OPENPILOT_PREFIX'), restart_on_exit=True),
   PythonProcess("extstoraged", "openpilot.starpilot.system.extstorage", always_run,
                 enabled=COMMA_HARDWARE and not os.environ.get('OPENPILOT_PREFIX'), restart_on_exit=True),
+  PythonProcess("eventmarkerd", "openpilot.starpilot.system.eventmarker", only_onroad,
+                enabled=COMMA_HARDWARE and not os.environ.get('OPENPILOT_PREFIX')),
   PythonProcess(
     "companion_uplink",
     "openpilot.starpilot.galaxy.companion_uplink_daemon",
