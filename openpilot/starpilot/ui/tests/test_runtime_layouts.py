@@ -22,19 +22,21 @@ class TestOptInLayouts(unittest.TestCase):
   def test_compact_device_has_one_display_entry_and_reuses_panel(self):
     from openpilot.starpilot.ui.display_compact import DisplayCompact
     from openpilot.starpilot.ui import replay_settings
+    from openpilot.starpilot.ui.extstorage_compact import ExternalDriveCompact
     from openpilot.selfdrive.ui.mici.layouts.settings.device import device_layout
     layout = runtime_app.StarMiciMainLayout.__new__(runtime_app.StarMiciMainLayout)
     layout.star = self._session()
     layout._compact_panels = {}
-    panel, entry, replay = Mock(), Mock(), Mock()
+    panel, entry, drive, replay = Mock(), Mock(), Mock(), Mock()
     with patch.object(device_layout, "DeviceLayoutMici", return_value=panel) as create, \
          patch.object(DisplayCompact, "entry_button", return_value=entry), \
+         patch.object(ExternalDriveCompact, "entry_button", return_value=drive), \
          patch.object(replay_settings, "replay_entry", return_value=replay), \
          patch.object(runtime_app.gui_app, "push_widget") as push:
       layout._open_compact_destination(runtime_app.Destination.DEVICE)
       layout._open_compact_destination(runtime_app.Destination.DEVICE)
       create.assert_called_once()
-      panel._scroller.add_widgets.assert_called_once_with([entry, replay])
+      panel._scroller.add_widgets.assert_called_once_with([entry, drive, replay])
       self.assertEqual(push.call_count, 2)
       push.assert_called_with(panel)
 

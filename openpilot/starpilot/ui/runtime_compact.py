@@ -151,7 +151,9 @@ class StarMiciMainLayout(MiciMainLayout):
       if destination == runtime.Destination.DEVICE:
         from openpilot.starpilot.ui.display_compact import DisplayCompact
         from openpilot.starpilot.ui.replay_settings import replay_entry
-        panel._scroller.add_widgets([DisplayCompact(self.star).entry_button(), replay_entry(self.star)])
+        from openpilot.starpilot.ui.extstorage_compact import ExternalDriveCompact
+        panel._scroller.add_widgets([DisplayCompact(self.star).entry_button(), ExternalDriveCompact().entry_button(),
+                                     replay_entry(self.star)])
       self._compact_panels[destination] = panel
     runtime.gui_app.push_widget(panel)
 

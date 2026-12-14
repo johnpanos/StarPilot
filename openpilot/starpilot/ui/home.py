@@ -24,6 +24,8 @@ from openpilot.starpilot.ui.presentation import BitmapFonts, FontRole, Profile
 
 BLUETOOTH_COLORS = {"off": rl.Color(255, 255, 255, 102), "on": rl.Color(255, 255, 255, 230), "connected": rl.Color(0, 130, 252, 230)}
 JETLINK_COLORS = {"plugged": rl.Color(160, 160, 160, 255), "connected": rl.Color(70, 200, 110, 255)}
+DRIVE_COLORS = {"ok": rl.Color(70, 200, 110, 255), "busy": rl.Color(255, 255, 255, 230),
+                "warn": rl.Color(255, 176, 46, 255), "bad": rl.Color(235, 70, 70, 255)}
 
 
 def draw_jetlink(rect: rl.Rectangle, state: str) -> None:
@@ -34,6 +36,21 @@ def draw_jetlink(rect: rl.Rectangle, state: str) -> None:
   body = rl.Rectangle(rect.x + rect.width * 0.18, rect.y, rect.width * 0.64, rect.height)
   rl.draw_rectangle_rounded_lines_ex(body, 0.3, 8, max(2.0, rect.width * 0.08), color)
   rl.draw_circle_v(rl.Vector2(body.x + body.width / 2, body.y + body.height * 0.8), max(2.0, rect.width * 0.07), color)
+
+
+def draw_drive(rect: rl.Rectangle, tone: str) -> None:
+  """External drive icon: a drive body with a status light; the light pulses while copying."""
+  color = DRIVE_COLORS.get(tone)
+  if color is None:
+    return
+  body = rl.Rectangle(rect.x, rect.y + rect.height * 0.22, rect.width, rect.height * 0.56)
+  rl.draw_rectangle_rounded_lines_ex(body, 0.35, 8, max(2.0, rect.height * 0.07), color)
+  light = color
+  if tone == "busy":
+    light = rl.Color(color.r, color.g, color.b, int(255 * (0.35 + 0.65 * (0.5 - 0.5 * math.cos(rl.get_time() * 6)))))
+  rl.draw_circle_v(rl.Vector2(body.x + body.width * 0.78, body.y + body.height / 2), max(2.0, rect.height * 0.08), light)
+  rl.draw_rectangle_rec(rl.Rectangle(body.x + body.width * 0.18, body.y + body.height * 0.42,
+                                     body.width * 0.38, max(2.0, body.height * 0.16)), color)
 
 
 def validate_home_asset(directory: Path, filename: str) -> Path:
@@ -282,6 +299,8 @@ class HomeView:
       x += 58
     if state.recording_audio:
       self._icon("icons_mici/microphone.png", 32, 46, x, 193)
+      x += 50
+    draw_drive(rl.Rectangle(x, 195, 52, 42), state.drive)
 
   def close(self):
     if rl.is_window_ready():

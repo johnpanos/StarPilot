@@ -33,7 +33,6 @@ from dataclasses import dataclass, field
 
 from openpilot.starpilot.system.eventmarker import EVENTS_NAME
 from openpilot.system.loggerd.storage_roots import legacy_segment
-from openpilot.system.loggerd.uploader import get_directory_sort
 
 LABEL = 'commafour'
 MOUNT = Path('/data/commafour')
@@ -85,8 +84,9 @@ class Progress:
   lost: list[str] = field(default_factory=list)
 
 
-def _sort_key(name: str):
-  return get_directory_sort(name)
+def _sort_key(name: str) -> list[str]:
+  # Same order as the uploader's get_directory_sort, without importing the uploader into the UI.
+  return [s.rjust(10, '0') for s in name.rsplit('--', 1)]
 
 
 def mounted(path: Path) -> bool:

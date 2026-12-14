@@ -63,6 +63,15 @@ from openpilot.starpilot.ui.shell import ShellMode, ShellSnapshot
 from openpilot.starpilot.ui.software_state import DownloadLabel, SoftwareRequest, SoftwareState
 from openpilot.starpilot.ui.toggles_state import Personality, ToggleKey, TogglesState
 from openpilot.starpilot.saved_source import read_saved
+
+
+def drive_tone() -> str:
+  """Home icon tone for the external drive; never lets a drive status problem break Home."""
+  try:
+    from openpilot.starpilot.ui.extstorage_view import shared
+    return shared().view().tone
+  except Exception:
+    return "none"
 from openpilot.starpilot.speed_limits import offset_document
 
 
@@ -1040,7 +1049,7 @@ class RuntimeSnapshotAdapter:
                      recording_audio=bool(ui.recording_audio), bluetooth=bluetooth,
                      gpu_present=gpu_present, gpu_active=gpu_active, branch=_text(params, "GitBranch"),
                      gpu_state=getattr(getattr(ui, "chestnut_state", None), "value", "disconnected"),
-                     jetlink=jetlink)
+                     jetlink=jetlink, drive=drive_tone())
 
     settings_pages = (Destination.STAR, Destination.DEVICE, Destination.NETWORK, Destination.SOFTWARE, Destination.TOGGLES,
                       Destination.DRIVING_CONTROLS, Destination.SOUNDS, Destination.APPEARANCE,

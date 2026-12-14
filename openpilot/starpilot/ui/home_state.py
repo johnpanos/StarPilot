@@ -80,6 +80,7 @@ class HomeState:
   temperature_metric: bool = False
   temperature_high: bool = False
   jetlink: str = "off"
+  drive: str = "none"  # external drive tone: none, ok, busy, warn, bad
 
 
 @dataclass(frozen=True)
