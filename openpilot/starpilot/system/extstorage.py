@@ -1,0 +1,694 @@
+"""Copies drive recordings to a USB SSD labeled "commafour" while they are being recorded.
+
+Files loggerd is still writing are streamed: each pass appends whatever a source file grew by onto the
+drive's copy, so the drive trails the recording by a few seconds. A segment is assembled on the drive
+as <segment>.partial and renamed to its real name only when every file is complete and flushed, so a
+cut-off copy never looks finished; leftover .partial directories are deleted at the next mount.
+
+Copied segment names are appended to synced.txt on the drive. A listed segment is never copied again,
+even after it is pruned. When the drive has less than MIN_FREE_PCT free, the segments copied earliest
+are deleted, except bookmarked (preserved) ones.
+
+Parked, the drive is unmounted as soon as nothing is left to copy, so it can be unplugged with the car
+off. Eject unmounts it until it is unplugged. Copying also stops near the parked low-battery cutoff.
+
+UI interface: status JSON at STATUS_PATH; create EJECT_PATH to request an eject.
+"""
+from __future__ import annotations
+
+from collections import deque
+from collections.abc import Callable
+import ctypes
+import errno
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import threading
+import time
+from dataclasses import dataclass, field
+
+from openpilot.system.loggerd.storage_roots import legacy_segment
+from openpilot.system.loggerd.uploader import get_directory_sort
+
+LABEL = 'commafour'
+MOUNT = Path('/data/commafour')
+STATUS_PATH = Path('/dev/shm/starpilot-extstorage.json')
+EJECT_PATH = Path('/dev/shm/starpilot-extstorage-eject')
+BY_LABEL = Path('/dev/disk/by-label')
+
+FILESYSTEMS = frozenset({'ext4', 'ext3'})
+MIN_FREE_PCT = 10
+STALE_S = 30.0                  # a segment with lock files but no growth for this long was abandoned by loggerd
+COPY_BUDGET = 32 * 1024 * 1024  # bytes copied per pass, so a backlog never delays status updates or shutdown
+LOW_BATTERY_MARGIN_MV = 200     # stop copying this far above the parked shutdown cutoff
+FLAP_WINDOW_S = 600.0
+FLAP_COUNT = 3                  # removals within FLAP_WINDOW_S that suggest the port can't power the drive
+VOLTAGE_TAU_S = 45.0
+STOCK_CUTOFF_MV = 11800
+PRESERVE_ATTR = 'user.preserve'
+PRESERVE_VALUE = b'1'
+
+# States in which the drive is not mounted by us and may be unplugged.
+UNMOUNTED_STATES = frozenset({'parked', 'ejected', 'low_battery', 'wrong_fs'})
+
+
+def log(what: str, **kwargs) -> None:
+  try:
+    from openpilot.common.swaglog import cloudlog
+    cloudlog.event("extstorage", what=what, **kwargs)
+  except Exception:
+    pass
+
+
+class DriveGone(Exception):
+  """The mount point no longer holds the drive we mounted; writing would land on internal storage."""
+
+
+@dataclass
+class _Stream:
+  inode: int
+  copied: int = 0
+
+
+@dataclass
+class Progress:
+  copied_bytes: int = 0
+  pending: list[str] = field(default_factory=list)  # finished on the comma, not yet complete on the drive
+  active: str | None = None                          # segment still being recorded
+  behind_bytes: int = 0
+  completed: list[str] = field(default_factory=list)
+  lost: list[str] = field(default_factory=list)
+
+
+def _sort_key(name: str):
+  return get_directory_sort(name)
+
+
+def mounted(path: Path) -> bool:
+  """Whether path is a mount point. Read from mountinfo: a yanked drive's dead mount can't be stat'ed."""
+  target = str(path)
+  try:
+    with open('/proc/self/mountinfo') as f:
+      for line in f:
+        fields = line.split()
+        if len(fields) > 4 and fields[4].encode().decode('unicode_escape') == target:
+          return True
+  except OSError:
+    return os.path.ismount(path)
+  return False
+
+
+def _preserved(path: Path) -> bool:
+  try:
+    return os.getxattr(path, PRESERVE_ATTR) == PRESERVE_VALUE
+  except OSError:
+    return False
+
+
+class Mirror:
+  """Copies segments from src to root/realdata. Every write first checks guard()."""
+
+  def __init__(self, src: Path, root: Path, guard: Callable[[], bool] = lambda: True,
+               clock: Callable[[], float] = time.monotonic):
+    self.src = src
+    self.root = root
+    self.dst = root / 'realdata'
+    self.synced_path = root / 'synced.txt'
+    self.guard = guard
+    self.clock = clock
+    self.synced: list[str] = []
+    self._synced_set: set[str] = set()
+    self._streams: dict[tuple[str, str], _Stream] = {}
+    self._growth: dict[str, tuple[int, float]] = {}  # segment -> (total source bytes, when it last changed)
+
+  # --- drive bookkeeping
+
+  def _check(self) -> None:
+    if not self.guard():
+      raise DriveGone()
+
+  def open(self) -> None:
+    """Load synced.txt and delete copies interrupted before this mount."""
+    self._check()
+    self.dst.mkdir(parents=True, exist_ok=True)
+    self.synced_path.touch()
+    self.synced = [line for line in self.synced_path.read_text().splitlines() if line]
+    self._synced_set = set(self.synced)
+    self._streams.clear()
+    for entry in os.scandir(self.dst):
+      if entry.name.endswith('.partial') and entry.is_dir(follow_symlinks=False):
+        shutil.rmtree(entry.path, ignore_errors=True)
+
+  def forget(self) -> None:
+    """Drop in-progress copies after the drive is unmounted; they restart from zero at the next mount."""
+    self._streams.clear()
+
+  def _mark_synced(self, name: str) -> None:
+    self._check()
+    with open(self.synced_path, 'a') as f:
+      f.write(name + '\n')
+      f.flush()
+      os.fsync(f.fileno())
+    self.synced.append(name)
+    self._synced_set.add(name)
+
+  # --- source
+
+  def unsynced(self) -> list[str]:
+    try:
+      names = [e.name for e in os.scandir(self.src)
+               if legacy_segment(e.name) and e.name not in self._synced_set and e.is_dir(follow_symlinks=False)]
+    except FileNotFoundError:
+      return []
+    return sorted(names, key=_sort_key)
+
+  def has_work(self) -> bool:
+    return bool(self.unsynced())
+
+  def _source_files(self, seg: Path) -> tuple[dict[str, os.stat_result], bool]:
+    """Regular files of a segment and whether any lock file says loggerd is writing it."""
+    files, locked = {}, False
+    for entry in os.scandir(seg):
+      if entry.name.endswith('.lock'):
+        locked = True
+      elif not entry.name.startswith('.') and entry.is_file(follow_symlinks=False):
+        files[entry.name] = entry.stat(follow_symlinks=False)
+    return files, locked
+
+  def _recording(self, name: str, files: dict[str, os.stat_result], locked: bool) -> bool:
+    # Growth is timed on our own monotonic clock: file times jump when the comma sets its clock mid-drive.
+    total, now = sum(st.st_size for st in files.values()), self.clock()
+    last = self._growth.get(name)
+    if last is None or last[0] != total:
+      self._growth[name] = (total, now)
+      last = self._growth[name]
+    return locked and now - last[1] < STALE_S
+
+  # --- copying
+
+  def _copy_file(self, seg: str, name: str, src_file: Path, st: os.stat_result, out_dir: Path, budget: int) -> int:
+    key = (seg, name)
+    stream = self._streams.get(key)
+    out_path = out_dir / name
+    if stream is None or stream.inode != st.st_ino or st.st_size < stream.copied:
+      stream = self._streams[key] = _Stream(st.st_ino)  # new, replaced or truncated: start over
+      self._check()
+      with open(out_path, 'wb'):
+        pass
+    want = min(st.st_size - stream.copied, budget)
+    if want <= 0:
+      return 0
+    self._check()
+    in_fd = os.open(src_file, os.O_RDONLY)
+    try:
+      out_fd = os.open(out_path, os.O_WRONLY)
+      try:
+        os.lseek(out_fd, stream.copied, os.SEEK_SET)
+        done = 0
+        while done < want:
+          n = os.sendfile(out_fd, in_fd, stream.copied + done, want - done)
+          if n == 0:
+            break
+          done += n
+      finally:
+        os.close(out_fd)
+    finally:
+      os.close(in_fd)
+    stream.copied += done
+    return done
+
+  def _finish(self, name: str, files: dict[str, os.stat_result], out_dir: Path) -> None:
+    for extra in set(os.listdir(out_dir)) - set(files):
+      os.unlink(out_dir / extra)
+    for file in files:
+      fd = os.open(out_dir / file, os.O_RDONLY)
+      try:
+        os.fsync(fd)
+      finally:
+        os.close(fd)
+    final = self.dst / name
+    self._check()
+    if final.exists():
+      shutil.rmtree(final)
+    os.rename(out_dir, final)
+    if _preserved(self.src / name):
+      try:
+        os.setxattr(final, PRESERVE_ATTR, PRESERVE_VALUE)
+      except OSError:
+        pass
+    dir_fd = os.open(self.dst, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+      os.fsync(dir_fd)
+    finally:
+      os.close(dir_fd)
+    self._mark_synced(name)
+    for key in [k for k in self._streams if k[0] == name]:
+      del self._streams[key]
+    self._growth.pop(name, None)
+
+  def _abandon(self, name: str) -> None:
+    shutil.rmtree(self.dst / f'{name}.partial', ignore_errors=True)
+    for key in [k for k in self._streams if k[0] == name]:
+      del self._streams[key]
+    self._growth.pop(name, None)
+
+  def step(self, budget: int = COPY_BUDGET) -> Progress:
+    """Copy up to budget bytes, oldest segment first, and finish every segment that is complete."""
+    self._check()
+    progress = Progress()
+    names = self.unsynced()
+    for name in {seg for seg, _ in self._streams} - set(names):  # deleted from the comma since the last pass
+      self._abandon(name)
+      progress.lost.append(name)
+    for name in names:
+      seg = self.src / name
+      try:
+        files, locked = self._source_files(seg)
+      except FileNotFoundError:
+        self._abandon(name)
+        progress.lost.append(name)
+        continue
+      recording = self._recording(name, files, locked)
+      if recording:
+        progress.active = name
+      else:
+        progress.pending.append(name)
+
+      out_dir = self.dst / f'{name}.partial'
+      if progress.copied_bytes >= budget and not out_dir.exists():  # out of budget: count it, start it next pass
+        progress.behind_bytes += sum(st.st_size for st in files.values())
+        continue
+      self._check()
+      out_dir.mkdir(exist_ok=True)
+      try:
+        for file, st in sorted(files.items()):
+          if budget - progress.copied_bytes <= 0:
+            break
+          progress.copied_bytes += self._copy_file(name, file, seg / file, st, out_dir,
+                                                   budget - progress.copied_bytes)
+      except FileNotFoundError:
+        if not seg.exists():  # the comma deleted it to free space
+          self._abandon(name)
+          progress.lost.append(name)
+          progress.pending = [p for p in progress.pending if p != name]
+          if progress.active == name:
+            progress.active = None
+          continue
+        raise
+
+      remaining = sum(st.st_size - self._streams.get((name, f), _Stream(st.st_ino)).copied
+                      for f, st in files.items())
+      complete = all((s := self._streams.get((name, f))) is not None and s.inode == st.st_ino and s.copied == st.st_size
+                     for f, st in files.items())
+      if not recording and complete:
+        self._finish(name, files, out_dir)
+        progress.completed.append(name)
+        progress.pending.remove(name)
+      else:
+        progress.behind_bytes += remaining
+    if progress.lost:
+      log('segments deleted from the comma before they were copied', segments=progress.lost)
+    return progress
+
+  # --- space
+
+  def free_pct(self) -> float:
+    st = os.statvfs(self.root)
+    return 100.0 * st.f_bavail / st.f_blocks if st.f_blocks else 0.0
+
+  def prune(self, min_free_pct: float = MIN_FREE_PCT) -> bool:
+    """Delete the earliest-copied segments until min_free_pct is free. False if only bookmarked ones are left."""
+    candidates = iter(self.synced)
+    while self.free_pct() < min_free_pct:
+      victim = next((s for s in candidates if (self.dst / s).is_dir() and not _preserved(self.dst / s)), None)
+      if victim is None:
+        return False
+      self._check()
+      shutil.rmtree(self.dst / victim)
+      log('pruned', segment=victim)
+    return True
+
+
+class Drive:
+  """The USB drive found by its file system label and mounted at mount."""
+
+  def __init__(self, label: str = LABEL, mount: Path = MOUNT):
+    self.label = label
+    self.mount = mount
+
+  @staticmethod
+  def _run(*args: str, timeout: float = 15) -> subprocess.CompletedProcess:
+    return subprocess.run(['sudo', '-n', *args], capture_output=True, text=True, timeout=timeout)
+
+  def device(self) -> str | None:
+    link = BY_LABEL / self.label  # maintained by udev, so this is cheap enough to check every pass
+    return os.path.realpath(link) if link.exists() else None
+
+  def probe(self, dev: str) -> tuple[str, str]:
+    out = self._run('blkid', '-c', '/dev/null', '-o', 'export', dev).stdout
+    values = dict(line.split('=', 1) for line in out.splitlines() if '=' in line)
+    return values.get('TYPE', ''), values.get('UUID', '')
+
+  def count(self) -> int:
+    out = self._run('blkid', '-c', '/dev/null', '-t', f'LABEL={self.label}', '-o', 'device').stdout
+    return len(out.split())
+
+  def mounted(self) -> bool:
+    return mounted(self.mount)
+
+  def mount_dev(self) -> int:
+    return os.stat(self.mount).st_dev
+
+  def check(self, dev: str) -> int:
+    try:
+      return self._run('e2fsck', '-p', dev, timeout=300).returncode
+    except subprocess.TimeoutExpired:
+      return 8
+
+  def attach(self, dev: str) -> None:
+    self._run('mkdir', '-p', str(self.mount)).check_returncode()
+    self._run('mount', '-o', 'noatime,nosuid,nodev,noexec', dev, str(self.mount)).check_returncode()
+    self._run('chown', f'{os.getuid()}:{os.getgid()}', str(self.mount)).check_returncode()
+
+  def flush(self) -> None:
+    try:
+      fd = os.open(self.mount, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+      return
+    try:
+      if ctypes.CDLL(None, use_errno=True).syncfs(fd) != 0:
+        os.sync()
+    except (AttributeError, OSError):
+      os.sync()
+    finally:
+      os.close(fd)
+
+  def detach(self, lazy: bool = False) -> bool:
+    if not self.mounted():
+      return True
+    if not lazy:
+      self.flush()
+    try:
+      return self._run('umount', *(['-l'] if lazy else []), str(self.mount), timeout=5).returncode == 0
+    except subprocess.TimeoutExpired:
+      return False
+
+
+@dataclass
+class Inputs:
+  onroad: bool = False
+  voltage_mv: float | None = None  # low-passed car battery voltage
+  cutoff_mv: float = STOCK_CUTOFF_MV
+  eject: bool = False
+
+
+class Service:
+  def __init__(self, drive: Drive, src: Path, mirror_factory: Callable[..., Mirror] = Mirror,
+               clock: Callable[[], float] = time.monotonic):
+    self.drive = drive
+    self.src = src
+    self.mirror_factory = mirror_factory
+    self.clock = clock
+    self.mirror: Mirror | None = None
+    self.uuid = ''
+    self.fstype = ''
+    self.present = False
+    self.held = False       # ejected: stays unmounted until unplugged
+    self.unsafe = False     # unplugged while mounted
+    self.duplicate = False
+    self.removals: deque[float] = deque(maxlen=FLAP_COUNT)
+    self.mounted_dev: int | None = None
+    self.last_copy: float | None = None
+    self.space: tuple[int, int] | None = None  # free, total bytes
+    self.progress = Progress()
+    self.state = 'no_drive'
+    self.message = ''
+
+  # --- mounting
+
+  def _guard(self) -> bool:
+    try:
+      return self.drive.mounted() and self.drive.mount_dev() == self.mounted_dev
+    except OSError:
+      return False
+
+  def _attach(self, dev: str, onroad: bool) -> bool:
+    if not onroad:  # repairs can take minutes; while driving the kernel's journal replay is enough
+      rc = self.drive.check(dev)
+      if rc >= 4:
+        self._set('error', 'The file system check found errors it could not fix')
+        log('fsck failed', rc=rc)
+        return False
+    try:
+      self.drive.attach(dev)
+      self.mounted_dev = self.drive.mount_dev()
+      if self.mirror is None or self.mirror.root != self.drive.mount:
+        self.mirror = self.mirror_factory(self.src, self.drive.mount, guard=self._guard)
+      self.mirror.open()
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, DriveGone) as e:
+      log('mount failed', error=str(e))
+      self.drive.detach(lazy=True)
+      self.mounted_dev = None
+      self._set('error', 'Could not mount the drive')
+      return False
+    log('mounted', device=dev)
+    return True
+
+  def _detach(self, lazy: bool = False) -> bool:
+    if self.mirror is not None:
+      self.mirror.forget()
+    if self.drive.mounted():
+      self._update_space()
+    ok = self.drive.detach(lazy=lazy)
+    if ok:
+      self.mounted_dev = None
+      self.progress = Progress()
+    return ok
+
+  def _update_space(self) -> None:
+    try:
+      st = os.statvfs(self.drive.mount)
+      self.space = (st.f_bavail * st.f_frsize, st.f_blocks * st.f_frsize)
+    except OSError:
+      pass
+
+  def _set(self, state: str, message: str = '') -> None:
+    if state != self.state:
+      log('state', state=state, message=message)
+    self.state, self.message = state, message
+
+  # --- one pass
+
+  def tick(self, inputs: Inputs) -> dict:
+    now = self.clock()
+    dev = self.drive.device()
+    if dev is None:
+      if self.present:
+        self.removals.append(now)
+        if self.mounted_dev is not None or self.drive.mounted():
+          self.unsafe = True
+          self._detach(lazy=True)
+          self.mounted_dev = None
+      self.present = self.held = False
+      self.mirror = None
+      self._set('removed_unsafely' if self.unsafe else 'no_drive',
+                'The drive was unplugged without ejecting' if self.unsafe else '')
+      return self.status()
+
+    if not self.present:
+      self.present, self.unsafe = True, False
+      self.fstype, uuid = self.drive.probe(dev)
+      if uuid != self.uuid:
+        self.mirror = None
+      self.uuid = uuid
+      self.duplicate = self.drive.count() > 1
+      self.space = None
+
+    if self.fstype not in FILESYSTEMS:
+      self._set('wrong_fs', f'Format the drive as ext4 (it is {self.fstype or "unformatted"})')
+      return self.status()
+
+    if inputs.eject and not self.held:
+      self._set('ejecting')
+      if not self._detach():
+        self._set('busy', 'The drive is in use and could not be unmounted')
+        return self.status()
+      self.held = True
+      log('ejected')
+    if self.held:
+      self._set('ejected')
+      return self.status()
+
+    if not inputs.onroad and inputs.voltage_mv is not None and inputs.voltage_mv < inputs.cutoff_mv + LOW_BATTERY_MARGIN_MV:
+      if self._detach():
+        self._set('low_battery', 'Paused to save the car battery')
+      else:
+        self._set('busy', 'The drive is in use and could not be unmounted')
+      return self.status()
+
+    need = inputs.onroad or self.mirror is None or self.mirror.has_work()
+    if not need:
+      if self.drive.mounted() and not self._detach():
+        self._set('busy', 'The drive is in use and could not be unmounted')
+      else:
+        self._set('parked')
+      return self.status()
+
+    if not self._guard():
+      if self.drive.mounted():  # mounted by someone else or left over: start clean
+        self.drive.detach()
+      if not self._attach(dev, inputs.onroad):
+        return self.status()
+
+    assert self.mirror is not None
+    full = False
+    try:
+      self.progress = self.mirror.step()
+      if self.progress.completed:
+        self.last_copy = self.clock()  # monotonic, like the status timestamp
+      full = not self.mirror.prune()
+    except DriveGone:
+      self._set('error', 'The drive stopped responding')
+      self._detach(lazy=True)
+      return self.status()
+    except OSError as e:
+      if e.errno == errno.ENOSPC:
+        full = not self.mirror.prune()
+      else:
+        self._set('error', f'Drive error: {e.strerror or e}')
+        log('copy failed', error=str(e))
+        if e.errno in (errno.EIO, errno.EROFS, errno.ENODEV):
+          self._detach(lazy=True)
+        return self.status()
+    self._update_space()
+
+    if full:
+      self._set('full', 'The drive is full of bookmarked segments')
+    elif self.progress.pending:
+      self._set('copying')
+    else:
+      self._set('up_to_date')
+    return self.status()
+
+  def busy(self) -> bool:
+    return self.state in ('copying', 'up_to_date') and (bool(self.progress.pending) or self.progress.active is not None)
+
+  def close(self) -> None:
+    """Shutdown: leave partial copies for the next mount to clean up, flush and unmount quickly."""
+    if self.mounted_dev is not None or self.drive.mounted():
+      self._detach()
+
+  def status(self) -> dict:
+    warnings = []
+    if self.duplicate:
+      warnings.append('duplicate_label')
+    if len(self.removals) >= FLAP_COUNT and self.clock() - self.removals[0] < FLAP_WINDOW_S:
+      warnings.append('disconnecting')
+    mounted = self.mounted_dev is not None
+    return {
+      'version': 1,
+      'monotonic': self.clock(),
+      'state': self.state,
+      'message': self.message,
+      'safe_to_unplug': self.state in UNMOUNTED_STATES and not mounted,
+      'mounted': mounted,
+      'pending_segments': len(self.progress.pending),
+      'active_segment': self.progress.active,
+      'behind_bytes': self.progress.behind_bytes,
+      'free_bytes': self.space[0] if self.space else None,
+      'total_bytes': self.space[1] if self.space else None,
+      'last_copy': self.last_copy,
+      'warnings': warnings,
+    }
+
+
+def write_status(status: dict, path: Path = STATUS_PATH) -> None:
+  tmp = path.with_name(path.name + '.tmp')
+  try:
+    tmp.write_text(json.dumps(status))
+    os.replace(tmp, path)
+  except OSError:
+    pass
+
+
+def read_status(path: Path = STATUS_PATH, max_age_s: float = 10.0) -> dict | None:
+  """For the UI: the latest status, or None when the service is not running or has stopped updating."""
+  try:
+    status = json.loads(path.read_text())
+  except (OSError, ValueError):
+    return None
+  if not isinstance(status, dict) or status.get('version') != 1:
+    return None
+  if time.monotonic() - float(status.get('monotonic', 0)) > max_age_s:
+    return None
+  return status
+
+
+def request_eject(path: Path = EJECT_PATH) -> None:
+  path.touch()
+
+
+def _take_eject(path: Path = EJECT_PATH) -> bool:
+  try:
+    path.unlink()
+    return True
+  except FileNotFoundError:
+    return False
+
+
+def _cutoff_mv(params) -> float:
+  from openpilot.starpilot.power.offroad_preferences import read_saved
+  policy = read_saved(params).policy
+  return policy.cutoff_tenths * 100 if policy.enabled else STOCK_CUTOFF_MV
+
+
+def main() -> None:
+  import cereal.messaging as messaging
+  from cereal import log as capnp_log
+  from openpilot.common.hardware.hw import Paths
+  from openpilot.common.params import Params
+
+  os.nice(19)
+  subprocess.run(['ionice', '-c2', '-n7', '-p', str(os.getpid())], capture_output=True)  # low, but not idle: streaming must keep up
+  stop = threading.Event()
+  signal.signal(signal.SIGTERM, lambda *_: stop.set())
+  signal.signal(signal.SIGINT, lambda *_: stop.set())
+
+  params = Params()
+  sm = messaging.SubMaster(['deviceState', 'peripheralState'])
+  service = Service(Drive(), Path(Paths.log_root()))
+  voltage: float | None = None
+  cutoff, cutoff_read = float(STOCK_CUTOFF_MV), 0.0
+  last = time.monotonic()
+  _take_eject()  # an eject asked for before this process started is stale
+
+  while not stop.is_set():
+    sm.update(0)
+    now = time.monotonic()
+    dt, last = now - last, now
+    peripheral = sm['peripheralState']
+    if sm.seen['peripheralState'] and peripheral.pandaType != capnp_log.PandaState.PandaType.unknown and peripheral.voltage > 0:
+      k = min(1.0, dt / VOLTAGE_TAU_S)
+      voltage = peripheral.voltage if voltage is None else voltage + k * (peripheral.voltage - voltage)
+    if now - cutoff_read > 30:
+      cutoff, cutoff_read = _cutoff_mv(params), now
+    inputs = Inputs(onroad=sm.seen['deviceState'] and sm['deviceState'].started,
+                    voltage_mv=voltage, cutoff_mv=cutoff, eject=_take_eject())
+    try:
+      write_status(service.tick(inputs))
+    except Exception as e:  # never let a drive problem crash-loop; report it and retry
+      log('pass failed', error=repr(e))
+      service._set('error', 'Unexpected error, retrying')
+      write_status(service.status())
+    stop.wait(1.0 if service.busy() else 2.0)
+
+  service.close()
+  service._set('parked' if service.present else 'no_drive')
+  write_status(service.status())
+
+
+if __name__ == '__main__':
+  main()
