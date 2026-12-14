@@ -81,6 +81,8 @@ class HomeState:
   temperature_high: bool = False
   jetlink: str = "off"
   drive: str = "none"  # external drive tone: none, ok, busy, warn, bad
+  drive_label: str = ""  # time left while copying, "1h30m"
+  drive_progress: float | None = None  # 0..1 while copying
 
 
 @dataclass(frozen=True)

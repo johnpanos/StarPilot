@@ -6,7 +6,7 @@ service is not running, which shows as "status unknown", never as safe to unplug
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import time
 
 from openpilot.starpilot.system.extstorage import LABEL, read_status, request_eject
@@ -28,6 +28,8 @@ class DriveView:
   speed: str = ''   # "36 MB/s" while copying
   eta: str = ''     # "26 min left" while copying
   link: str = ''    # "usb 5 Gbps" while a drive is plugged in
+  short: str = ''   # Home drive icon while copying: time left, "1h30m"
+  progress: float | None = None  # Home drive icon while copying: share of the backlog done
 
 
 def size(n: float | int | None) -> str:
@@ -54,6 +56,16 @@ def time_left(seconds: float | int | None) -> str:
     return f'{minutes} min left'
   hours, minutes = divmod(minutes, 60)
   return f'{hours} h {minutes} min left' if minutes else f'{hours} h left'
+
+
+def short_time(seconds: float | int | None) -> str:
+  if seconds is None:
+    return ''
+  if seconds < 60:
+    return '<1m'
+  minutes = int(round(seconds / 60))
+  hours, minutes = divmod(minutes, 60)
+  return f'{hours}h{minutes:02d}m' if hours else f'{minutes}m'
 
 
 def link(mbps: int | None) -> str:
@@ -110,10 +122,12 @@ def describe(status: dict | None, now: float) -> DriveView:
   eta = time_left(status.get('eta_s')) if copying else ''
   usb = link(status.get('link_mbps'))
 
+  short = short_time(status.get('eta_s')) if copying else ''  # other states: the icon's color says it
+
   def view(tone: str, title: str, detail: str = '') -> DriveView:
     if warnings and tone in (OK, BUSY):
       tone = WARN
-    return DriveView(tone, title, detail, safe, can_eject, space, last_copy, warnings, rate, eta, usb)
+    return DriveView(tone, title, detail, safe, can_eject, space, last_copy, warnings, rate, eta, usb, short)
 
   if state == 'no_drive':
     return DriveView(NONE, 'no drive', f'plug in an ext4 ssd labeled {LABEL}')
@@ -155,12 +169,22 @@ class DriveStatus:
     self._max_age = max_age
     self._at = float('-inf')
     self._view = describe(None, 0.0)
+    self._peak = 0.0
 
   def view(self) -> DriveView:
     now = self._clock()
     if now - self._at >= self._max_age:
       self._at = now
-      self._view = describe(self._read(), now)
+      status = self._read()
+      view = describe(status, now)
+      if view.title == 'copying' and status:
+        # Progress through this backlog: measured against the most that was left since copying began.
+        behind = float(status.get('behind_bytes') or 0)
+        self._peak = max(self._peak, behind)
+        view = replace(view, progress=1.0 - behind / self._peak if self._peak else None)
+      else:
+        self._peak = 0.0
+      self._view = view
     return self._view
 
   def eject(self) -> None:

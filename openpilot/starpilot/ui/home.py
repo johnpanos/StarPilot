@@ -38,19 +38,37 @@ def draw_jetlink(rect: rl.Rectangle, state: str) -> None:
   rl.draw_circle_v(rl.Vector2(body.x + body.width / 2, body.y + body.height * 0.8), max(2.0, rect.width * 0.07), color)
 
 
-def draw_drive(rect: rl.Rectangle, tone: str) -> None:
-  """External drive icon: a drive body with a status light; the light pulses while copying."""
+def draw_drive(rect: rl.Rectangle, tone: str, fonts=None, label: str = "", progress: float | None = None) -> float:
+  """External drive icon: a drive body with a status light that pulses while copying. While copying with an
+  estimate, the body widens to hold the time left and fills from the left as the copy progresses.
+  Returns the width drawn."""
   color = DRIVE_COLORS.get(tone)
   if color is None:
-    return
-  body = rl.Rectangle(rect.x, rect.y + rect.height * 0.22, rect.width, rect.height * 0.56)
-  rl.draw_rectangle_rounded_lines_ex(body, 0.35, 8, max(2.0, rect.height * 0.07), color)
+    return 0.0
   light = color
   if tone == "busy":
     light = rl.Color(color.r, color.g, color.b, int(255 * (0.35 + 0.65 * (0.5 - 0.5 * math.cos(rl.get_time() * 6)))))
+  line = max(2.0, rect.height * 0.07)
+  if label and fonts is not None:
+    size = 26
+    text = fonts.measure(label, FontRole.ROMAN, size)
+    height = rect.height * 0.72
+    body = rl.Rectangle(rect.x, rect.y + (rect.height - height) / 2, text.width + 52, height)
+    if progress is not None:
+      done = max(0.0, min(1.0, progress)) * body.width
+      if done > 0:
+        rl.draw_rectangle_rounded(rl.Rectangle(body.x, body.y, max(done, body.height * 0.5), body.height), 0.35, 8,
+                                  rl.Color(color.r, color.g, color.b, 70))
+    rl.draw_rectangle_rounded_lines_ex(body, 0.35, 8, line, color)
+    fonts.draw(label, FontRole.ROMAN, size, body.x + 14, body.y + (body.height - text.height) / 2, color)
+    rl.draw_circle_v(rl.Vector2(body.x + body.width - 17, body.y + body.height / 2), max(2.0, rect.height * 0.08), light)
+    return body.width
+  body = rl.Rectangle(rect.x, rect.y + rect.height * 0.22, rect.width, rect.height * 0.56)
+  rl.draw_rectangle_rounded_lines_ex(body, 0.35, 8, line, color)
   rl.draw_circle_v(rl.Vector2(body.x + body.width * 0.78, body.y + body.height / 2), max(2.0, rect.height * 0.08), light)
   rl.draw_rectangle_rec(rl.Rectangle(body.x + body.width * 0.18, body.y + body.height * 0.42,
                                      body.width * 0.38, max(2.0, body.height * 0.16)), color)
+  return rect.width
 
 
 def validate_home_asset(directory: Path, filename: str) -> Path:
@@ -300,7 +318,7 @@ class HomeView:
     if state.recording_audio:
       self._icon("icons_mici/microphone.png", 32, 46, x, 193)
       x += 50
-    draw_drive(rl.Rectangle(x, 195, 52, 42), state.drive)
+    draw_drive(rl.Rectangle(x, 195, 52, 42), state.drive, self.fonts, state.drive_label, state.drive_progress)
 
   def close(self):
     if rl.is_window_ready():

@@ -96,3 +96,26 @@ def test_a_failed_check_is_a_warning_with_its_count():
   assert view.tone == v.WARN and view.warnings == ('2 copies failed a check',)
   one = describe(status('parked', mounted=False, scrub={'bad': 1}, warnings=['check_failed']), 100)
   assert one.warnings == ('1 copy failed a check',)
+
+
+def test_home_labels():
+  assert v.short_time(5400) == '1h30m' and v.short_time(1583) == '26m' and v.short_time(30) == '<1m' and v.short_time(None) == ''
+  assert describe(status('copying', eta_s=5400), 100).short == '1h30m'
+  assert describe(status('copying'), 100).short == ''  # no estimate yet: just the pulsing icon
+  for state in ('up_to_date', 'parked', 'checking', 'removed_unsafely'):
+    assert describe(status(state), 100).short == ''  # the icon's color says it
+  assert describe(None, 100).short == ''
+
+
+def test_home_progress_runs_from_the_largest_backlog_seen_and_resets_after():
+  reads = iter([status('copying', behind_bytes=100e9), status('copying', behind_bytes=75e9),
+                status('copying', behind_bytes=120e9), status('copying', behind_bytes=30e9), status('up_to_date')])
+  now = [0.0]
+  cache = DriveStatus(read=lambda: next(reads), clock=lambda: now[0])
+  progress = []
+  for _ in range(5):
+    progress.append(cache.view().progress)
+    now[0] += 1
+  assert progress[0] == 0.0 and progress[1] == 0.25
+  assert progress[2] == 0.0 and progress[3] == 0.75  # a new drive's recordings raise the total
+  assert progress[4] is None
