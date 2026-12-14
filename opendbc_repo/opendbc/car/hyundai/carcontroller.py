@@ -155,6 +155,8 @@ class CarController(CarControllerBase):
     self.pe_startup = None
     self.ev9_longitudinal = EV9LongitudinalPolicy() if ev9_long_qualified(CP) else None
     self.ev9_lead_inputs = None
+    self.ev6_override_frames = -1  # EV6 HDA II cluster: 100 Hz frames since the gas override began
+    self.ev6_cluster_lead = None   # EV6 HDA II cluster: last lead distance sent as ACC_ObjDist (m), None = no lead
     self.ev9_legacy_envelope = LegacyAngleEnvelope() if self.ev9_longitudinal is not None or self.pe_longitudinal is not None else None
     self.ev9_angle_filter = FirstOrderFilter(0.0, 0.2, DT_CTRL) if self.ev9_longitudinal is not None or self.pe_longitudinal is not None else None
     self.ioniq6_accel_request = None
@@ -781,13 +783,22 @@ class CarController(CarControllerBase):
         if self.frame % 5 == 0:
           left_warning = update_blindspot_warning(ccnc_longitudinal.left_warning, left_escalated, CC.leftBlinker)
           right_warning = update_blindspot_warning(ccnc_longitudinal.right_warning, right_escalated, CC.rightBlinker)
+        cluster_kwargs = {}
+        if pe_long and is_ev6_hda2(self.CP):
+          # EV6 HDA II: put back the cluster content the silenced ADAS ECU showed (speed-limit sign, lead
+          # distance, gap marker, gas-override blink, reverse state). The EV9 sender has no such argument.
+          override = CC.enabled and CC.cruiseControl.override
+          self.ev6_override_frames = (self.ev6_override_frames + 1 if self.ev6_override_frames >= 0 else 0) if override else -1
+          cluster_kwargs["ev6_cluster"] = long_sender.ev6_cluster_state(
+            CS.camera_sign, self.ev6_override_frames, CC.enabled, CS.out.vEgo, self.ev6_cluster_lead,
+            CS.out.gearShifter == structs.CarState.GearShifter.reverse)
         can_sends.extend(long_sender.create_ccnc_adrv_messages(
           self.packer, self.CP, self.CAN, self.frame, CC.enabled, CS.out.cruiseState.available, hud_control, CS.out,
           CS.is_metric, CC.latActive or CC.enabled, active and self.angle_gain_last != 0.0 and not CS.out.steeringPressed,
           CS.left_blindspot_from_radar, CS.right_blindspot_from_radar, drive_gear=drive, hba_icon=CS.hba_icon,
           left_escalated=left_escalated, right_escalated=right_escalated,
           left_warning_lamp=left_warning.mirror_lamp_active, right_warning_lamp=right_warning.mirror_lamp_active,
-          left_sound_active=left_warning.sound_active, right_sound_active=right_warning.sound_active))
+          left_sound_active=left_warning.sound_active, right_sound_active=right_warning.sound_active, **cluster_kwargs))
         if pe_long and is_ev6_hda2(self.CP):
           # EV6 HDA II radar expects live motion from the ADAS ECU on ACAN, not PE's static heartbeat.
           reverse = CS.out.gearShifter == structs.CarState.GearShifter.reverse
@@ -865,6 +876,8 @@ class CarController(CarControllerBase):
           lead = (self.ev9_lead_inputs.update(CS.ev9_camera_lead, hud_control.leadVisible, now_nanos)
                   if self.ev9_lead_inputs is not None else ABSENT)
           lead_visible, lead_distance, lead_rel_speed = lead.visible, lead.distance, lead.relative_speed
+          # Stock EV6 0x162 LEAD_DISTANCE equals ACC_ObjDist: reuse this lead (one frame later) for the cluster.
+          self.ev6_cluster_lead = lead_distance if CC.enabled and lead_visible else None
           accel = float(np.clip(accel, -3.5, ACCEL_MAX_TAKEOFF))
           can_sends.append(long_sender.create_ccnc_acc_control(
             self.packer, self.CAN, CC.enabled, accel, ccnc_longitudinal.stop.stop_request,

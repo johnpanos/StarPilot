@@ -1,8 +1,58 @@
+from dataclasses import dataclass
+
 import numpy as np
 from opendbc.car import CanData
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.hyundai.values import CAR
 from opendbc.car.hyundai.hyundaicanfd import hkg_can_fd_checksum
+
+NO_DISTANCE = 204.6  # m, "no value" in the 0.1 m distance fields (0x161 TARGET_DISTANCE, 0x162 LEAD_DISTANCE, ACC_ObjDist)
+# While the driver overrides with the gas, the stock EV6 ADAS ECU blinks the set-speed group of 0x161:
+# shown for 0.6 s, hidden for 0.4 s (100 Hz control frames).
+OVERRIDE_BLINK_PERIOD = 100
+OVERRIDE_BLINK_ON = 60
+
+
+@dataclass(frozen=True)
+class EV6ClusterState:
+  """Cluster/HUD content the stock EV6 HDA II ADAS ECU puts in 0x161/0x162/0x1E5.
+
+  Decoded from stock 2026 EV6 drives (safety word 0x7891): 0x162 SPEEDLIMIT/SPEEDLIMIT_FLASH/SIGNS relay the front
+  camera's FR_CMR_02_100ms, 0x162 LEAD_DISTANCE equals SCC_CONTROL ACC_ObjDist, 0x161 TARGET_DISTANCE equals
+  SCC_CONTROL bits 192:11, and 0x1E5 sets three bits while in reverse.
+  """
+  override_frames: int = -1           # 100 Hz frames since the gas override began; -1 = no override
+  desired_distance: float = NO_DISTANCE
+  lead_distance: float | None = None  # same lead as ACC_ObjDist; None = no lead
+  sign_speed: int | None = None       # ISLW_SpdCluMainDis; None = no fresh camera frame (keep the neutral body)
+  sign_flash: int = 2
+  sign_extra: int = 0
+  reverse: bool = False
+
+
+def ccnc_desired_headway(enabled: bool, v_ego: float) -> float:
+  """Desired following distance sent in SCC_CONTROL bits 192:11 (and mirrored to 0x161 TARGET_DISTANCE)."""
+  return min(max(round(1.625 * max(v_ego, 0.0), 1), 3.5), NO_DISTANCE) if enabled else NO_DISTANCE
+
+
+def ev6_sign_flash(speed_warning: int, system_status: int, option_status: int) -> int:
+  """0x162 SPEEDLIMIT_FLASH from FR_CMR_02_100ms: 4 overspeed, 1 sign system unavailable, 2 normal."""
+  if speed_warning == 1:
+    return 4
+  return 1 if system_status != 0 or option_status == 7 else 2
+
+
+def ev6_cluster_state(camera_sign, override_frames: int, enabled: bool, v_ego: float,
+                      lead_distance: float | None, reverse: bool) -> EV6ClusterState:
+  """camera_sign: (ISLW_SpdCluMainDis, ISLW_SysSta, ISLA_SpdWrn, ISLA_AddtnlSign, ISLA_OptUsmSta) or None when stale."""
+  sign = {}
+  if camera_sign is not None:
+    speed, system_status, speed_warning, extra, option_status = camera_sign
+    sign = dict(sign_speed=int(speed), sign_flash=ev6_sign_flash(speed_warning, system_status, option_status),
+                sign_extra=int(extra))
+  return EV6ClusterState(override_frames=override_frames if enabled else -1,
+                         desired_distance=ccnc_desired_headway(enabled, v_ego),
+                         lead_distance=lead_distance, reverse=reverse, **sign)
 
 def _set_value(msg: bytearray, sig, ival: int) -> None:
   i = sig.lsb // 8
@@ -49,7 +99,7 @@ def create_ev6_lfa_status(packer, CAN, lat_active: bool):
 def create_ccnc_blindspot_status_messages(packer, CP, CAN, counter, left_blindspot=False, right_blindspot=False,
                                            left_escalated=False, right_escalated=False, drive_gear=False,
                                            left_warning_lamp=False, right_warning_lamp=False,
-                                           left_sound_active=False, right_sound_active=False):
+                                           left_sound_active=False, right_sound_active=False, reverse=False):
   left_state = 2 if left_blindspot and left_escalated else (1 if left_blindspot else 0)
   right_state = 2 if right_blindspot and right_escalated else (1 if right_blindspot else 0)
   left_osm_state = 2 if left_warning_lamp else 1 if left_state == 1 else 0
@@ -71,8 +121,22 @@ def create_ccnc_blindspot_status_messages(packer, CP, CAN, counter, left_blindsp
       packer, CP, CAN, 0x1BA, counter, "ADAS_CMD_50_50ms", desired_fields,
     ),
 
-    _create_ccnc_adrv_message(CP.carFingerprint, 0x1E5, CAN.ECAN, counter),
+    _create_ccnc_reverse_status(CP.carFingerprint, CAN.ECAN, counter, reverse),
   ]
+
+
+def _create_ccnc_reverse_status(car_fingerprint, bus: int, counter: int, reverse: bool) -> CanData:
+  msg = _create_ccnc_adrv_message(car_fingerprint, 0x1E5, bus, counter)
+  if not reverse:
+    return msg
+  # Stock EV6 HDA II in reverse gear: bits 30:2 = 2, 32:3 = 2 and bit 80 set (gear-R crosstab of stock 0x1E5).
+  d = bytearray(msg.dat)
+  d[3] |= 0x80
+  d[4] |= 0x02
+  d[10] |= 0x01
+  crc = hkg_can_fd_checksum(0x1E5, None, d)
+  d[0], d[1] = crc & 0xFF, (crc >> 8) & 0xFF
+  return CanData(0x1E5, bytes(d), bus)
 
 def create_ccnc_adrv_messages(packer, CP, CAN, frame, enabled, main_cruise_enabled, hud, out, is_metric,
                               steering_available, steering_active, left_blindspot, right_blindspot,
@@ -80,7 +144,8 @@ def create_ccnc_adrv_messages(packer, CP, CAN, frame, enabled, main_cruise_enabl
                               hba_icon=0,
                               left_escalated=False, right_escalated=False,
                               left_warning_lamp=False, right_warning_lamp=False,
-                              left_sound_active=False, right_sound_active=False):
+                              left_sound_active=False, right_sound_active=False,
+                              ev6_cluster: EV6ClusterState | None = None):
   ret = [
     _create_ccnc_adrv_message(CP.carFingerprint, address, CAN.ECAN, frame // period)
     for address, period in _CCNC_ADRV_PERIODS[CP.carFingerprint].items() if frame % period == 0
@@ -88,12 +153,13 @@ def create_ccnc_adrv_messages(packer, CP, CAN, frame, enabled, main_cruise_enabl
   if frame % 5 == 0:
     ret.extend(create_ccnc_angle_long_status_messages(
       packer, CP, CAN, frame // 5, enabled, main_cruise_enabled, hud, out, is_metric,
-      steering_available, steering_active, hba_icon,
+      steering_available, steering_active, hba_icon, ev6_cluster=ev6_cluster,
     ))
     ret.extend(create_ccnc_blindspot_status_messages(
       packer, CP, CAN, frame // 5, left_blindspot, right_blindspot, left_escalated, right_escalated,
       drive_gear,
       left_warning_lamp, right_warning_lamp, left_sound_active, right_sound_active,
+      reverse=ev6_cluster is not None and ev6_cluster.reverse,
     ))
   return ret
 
@@ -165,7 +231,7 @@ def create_ccnc_acc_control(packer, CAN, enabled: bool, accel: float,
     accel = 0.0
 
   lead_visible = bool(enabled and lead_visible)
-  desired_headway = min(max(round(1.625 * max(v_ego, 0.0), 1), 3.5), 204.6) if enabled else 204.6
+  desired_headway = ccnc_desired_headway(enabled, v_ego)
   values = {
     "ACCMode": 0 if not enabled else (2 if gas_override else 1),
     "MainMode_ACC": int(bool(main_mode_acc)),
@@ -201,7 +267,8 @@ def create_ccnc_acc_control(packer, CAN, enabled: bool, accel: float,
 def create_ccnc_angle_long_status_messages(packer, CP, CAN, counter: int, enabled: bool = False,
                                          main_cruise_enabled: bool = False, hud=None, out=None,
                                          is_metric: bool = True, steering_available: bool = False,
-                                         steering_active: bool = False, hba_icon: int = 0) -> list[CanData]:
+                                         steering_active: bool = False, hba_icon: int = 0,
+                                         ev6_cluster: EV6ClusterState | None = None) -> list[CanData]:
   cruise_speed = round(out.vCruiseCluster * (1 if is_metric else CV.KPH_TO_MPH)) if out is not None else 0
   display_speed = (40 if is_metric else 25) if cruise_speed > (145 if is_metric else 90) else max(cruise_speed, 0)
   main_standby = bool(main_cruise_enabled and not enabled)
@@ -234,10 +301,33 @@ def create_ccnc_angle_long_status_messages(packer, CP, CAN, counter: int, enable
     "FAULT_HBA", "FAULT_ESS",
   )}
   values_162["VIBRATE"] = 0
+  if ev6_cluster is not None:
+    _apply_ev6_cluster(values_161, values_162, ev6_cluster, enabled, main_standby)
   return [
     _create_ccnc_adrv_message_with_signals(packer, CP, CAN, 0x161, counter, "CCNC_0x161", values_161),
     _create_ccnc_adrv_message_with_signals(packer, CP, CAN, 0x162, counter, "CCNC_0x162", values_162),
   ]
+
+def _apply_ev6_cluster(values_161: dict, values_162: dict, ev6: EV6ClusterState, enabled: bool, main_standby: bool) -> None:
+  """Stock EV6 HDA II 0x161 gap graphic / set-speed group and 0x162 sign + lead relay (see EV6ClusterState).
+
+  Stock 0x161 states (SETSPEED, SETSPEED_HUD, TARGET, DISTANCE_SPACING):
+    engaged 3/2/1/1, gas override 3/3/1/1 blinking to 0/0/0/0, standby 1/1/0/0, off 0/0/0/0.
+  DISTANCE_CAR (2/1/0) and SETSPEED_SPEED keep their values through the blink.
+  """
+  override = enabled and ev6.override_frames >= 0
+  shown = enabled and (not override or ev6.override_frames % OVERRIDE_BLINK_PERIOD < OVERRIDE_BLINK_ON)
+  values_161.update({
+    "SETSPEED": 3 if shown else 1 if main_standby else 0,
+    "SETSPEED_HUD": (3 if override else 2) if shown else 1 if main_standby else 0,
+    "TARGET": 1 if shown else 0,
+    "DISTANCE_SPACING": 1 if shown else 0,
+    "TARGET_DISTANCE": ev6.desired_distance if enabled else NO_DISTANCE,
+  })
+  values_162["LEAD_DISTANCE"] = float(np.clip(ev6.lead_distance, 0.0, 204.5)) if ev6.lead_distance is not None else NO_DISTANCE
+  if ev6.sign_speed is not None:
+    values_162.update({"SPEEDLIMIT": ev6.sign_speed, "SPEEDLIMIT_FLASH": ev6.sign_flash, "SIGNS": ev6.sign_extra})
+
 
 def create_radar_heartbeat(counter, brake_pressed, accelerator_pressed):
   d = bytearray.fromhex("000000000000000000000000ff1fffff55ffff00a8000000")

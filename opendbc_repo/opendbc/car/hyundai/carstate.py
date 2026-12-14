@@ -153,6 +153,7 @@ class CarState(CarStateBase):
     self.ccnc_162_ts_ns = 0
     self.ccnc_1b5_ts_ns = 0
     self.dashboard_limit = LimitTracker()
+    self.camera_sign = None
     self.dashboard_stop_sign = None
     self.drive_mode = None
     self.ioniq6_bsm_sources = (Ioniq6BlindspotSources()
@@ -646,6 +647,16 @@ class CarState(CarStateBase):
       system_status = int(sign_bus.vl["FR_CMR_02_100ms"]["ISLW_SysSta"])
       status, value_mps = hyundai_canfd_sign(speed, system_status, self.is_metric)
       self.dashboard_limit.update(timestamp, status, value_mps, valid_until_ns=expiry)
+
+    # EV6 HDA II long relays the camera's sign into 0x162 like the silenced ADAS ECU did. None when the
+    # camera frame (10 Hz) is older than 1 s relative to the 100 Hz wheel speeds.
+    self.camera_sign = None
+    if self.pe_long and is_ev6_hda2(self.CP) and sign_bus is cp and timestamp:
+      now_ns = cp.ts_nanos["WHEEL_SPEEDS"]["WHL_SpdFLVal"]
+      if 0 <= now_ns - timestamp < 1_000_000_000:
+        sign = sign_bus.vl["FR_CMR_02_100ms"]
+        self.camera_sign = (int(sign["ISLW_SpdCluMainDis"]), int(sign["ISLW_SysSta"]), int(sign["ISLA_SpdWrn"]),
+                            int(sign["ISLA_AddtnlSign"]), int(sign["ISLA_OptUsmSta"]))
 
     stamp = cp_cam.ts_nanos["ADAS_0x380"]["STOP_SIGN"]
     self.dashboard_stop_sign = (bool(cp_cam.vl["ADAS_0x380"]["STOP_SIGN"]), stamp) if stamp > 0 else None
