@@ -13,7 +13,7 @@ from openpilot.starpilot.system.extstorage import Mirror
 
 SEG = '00000010--0123456789--{}'
 BUDGET = 700  # small, so files take several passes and there are more points to interrupt
-RISKY = ('sendfile', 'rename', 'replace', 'fsync', 'truncate')
+RISKY = ('pwrite', 'rename', 'replace', 'fsync', 'truncate')
 
 
 class Crash(Exception):
@@ -227,3 +227,89 @@ def test_a_drive_from_the_previous_version_keeps_its_events(tmp_path):
   state.write_text(json.dumps({'ino': data['ino'], 'offset': data['offset']}))  # saved before 'dst' existed
   converge(src, root, Clock(), [])
   check(src, root)
+
+
+DAY = 86400.0
+
+
+def copied(tmp_path: Path, n: int = 0) -> tuple[Path, Path, Mirror]:
+  src, root = fresh(tmp_path, n)
+  converge(src, root, Clock(), timeline(src))
+  mirror = Mirror(src, root, clock=Clock())
+  mirror.open()
+  return src, root, mirror
+
+
+def scrub_all(mirror: Mirror, now: float) -> dict:
+  for _ in range(100):
+    progress = mirror.scrub_step(now, budget=1000)
+    if not mirror.scrub_due(now):
+      return progress
+  raise AssertionError('check did not finish')
+
+
+def test_the_parked_check_reads_every_copy_and_then_waits_a_month(tmp_path):
+  src, root, mirror = copied(tmp_path)
+  assert mirror.scrub_due(0.0)
+  progress = scrub_all(mirror, 0.0)
+  assert progress == {'checked': 3, 'total': 3, 'bad': 0, 'unverifiable': 0}
+  assert not mirror.scrub_due(29 * DAY) and mirror.scrub_due(31 * DAY)
+
+
+def test_the_parked_check_resumes_after_a_restart(tmp_path):
+  src, root, mirror = copied(tmp_path)
+  mirror.scrub_step(0.0, budget=1)  # one segment
+  assert mirror.scrub_progress()['checked'] == 1
+  again = Mirror(src, root, clock=Clock())
+  again.open()
+  assert again.scrub_progress()['checked'] == 1
+  assert scrub_all(again, 0.0)['checked'] == 3
+
+
+def test_a_bad_copy_still_on_the_comma_is_copied_again(tmp_path):
+  src, root, mirror = copied(tmp_path)
+  bad = root / 'realdata' / SEG.format(1) / 'fcamera.hevc'
+  data = bytearray(bad.read_bytes())
+  data[100] ^= 0xFF
+  bad.write_bytes(bytes(data))
+  progress = scrub_all(mirror, 0.0)
+  assert progress['bad'] == 0 and SEG.format(1) not in mirror.synced
+  assert not (root / 'realdata' / SEG.format(1)).exists()
+  converge(src, root, Clock(), [])
+  check(src, root)
+
+
+def test_a_bad_copy_the_comma_no_longer_has_is_reported(tmp_path):
+  src, root, mirror = copied(tmp_path)
+  bad = root / 'realdata' / SEG.format(0) / 'rlog.zst'
+  bad.write_bytes(b'garbage' + bad.read_bytes()[7:])
+  shutil.rmtree(src / SEG.format(0))
+  progress = scrub_all(mirror, 0.0)
+  assert progress['bad'] == 1 and mirror._scrub['bad'] == [SEG.format(0)]
+  assert (root / 'realdata' / SEG.format(0)).exists()  # kept: it is the only copy left
+
+
+def test_copies_made_before_checksums_get_them_from_the_comma(tmp_path):
+  src, root, mirror = copied(tmp_path)
+  for seg in (SEG.format(0), SEG.format(1)):
+    (root / 'realdata' / seg / extstorage.SUMS_NAME).unlink()
+  shutil.rmtree(src / SEG.format(1))  # this one can no longer be checked
+  progress = scrub_all(mirror, 0.0)
+  assert progress['unverifiable'] == 1 and progress['bad'] == 0
+  sums = (root / 'realdata' / SEG.format(0) / extstorage.SUMS_NAME).read_text()
+  assert 'rlog.zst' in sums and not (root / 'realdata' / SEG.format(1) / extstorage.SUMS_NAME).exists()
+
+
+def test_the_parked_check_runs_only_when_parked_and_unmounts_when_done(tmp_path, monkeypatch):
+  monkeypatch.setattr(Mirror.scrub_step, '__defaults__', (1,))  # one segment a pass
+  from openpilot.starpilot.system.tests.test_extstorage import FakeDrive
+  from openpilot.starpilot.system.extstorage import Inputs, Service
+  src, root, _ = copied(tmp_path)
+  clock = Clock()
+  drive = FakeDrive(root)
+  svc = Service(drive, src, mirror_factory=lambda s, r, guard: Mirror(s, r, guard=guard, clock=clock),
+                clock=clock, wall=lambda: 0.0)
+  assert svc.tick(Inputs(onroad=True))['state'] == 'up_to_date'  # driving: no check
+  states = [svc.tick(Inputs())['state'] for _ in range(10)]
+  assert 'checking' in states and states[-1] == 'parked' and not drive.is_mounted
+  assert svc.status()['scrub']['checked'] == 3

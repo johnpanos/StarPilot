@@ -83,3 +83,16 @@ def test_status_is_read_at_most_every_half_second_and_after_eject(monkeypatch):
   cache.eject()
   cache.view()
   assert len(reads) == 3
+
+
+def test_the_parked_check_shows_its_progress_and_can_be_ejected():
+  view = describe(status('checking', scrub={'checked': 120, 'total': 860, 'bad': 0}), 100)
+  assert (view.tone, view.title, view.detail) == (v.BUSY, 'checking copies', '120 of 860 segments')
+  assert view.can_eject and not view.safe
+
+
+def test_a_failed_check_is_a_warning_with_its_count():
+  view = describe(status('parked', mounted=False, safe_to_unplug=True, scrub={'bad': 2}, warnings=['check_failed']), 100)
+  assert view.tone == v.WARN and view.warnings == ('2 copies failed a check',)
+  one = describe(status('parked', mounted=False, scrub={'bad': 1}, warnings=['check_failed']), 100)
+  assert one.warnings == ('1 copy failed a check',)

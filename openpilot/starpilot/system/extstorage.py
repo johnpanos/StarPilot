@@ -3,9 +3,15 @@
 Files loggerd is still writing are streamed: each pass appends whatever a source file grew by onto the
 drive's copy, so the drive trails the recording by a few seconds. A segment is assembled on the drive
 as <segment>.partial and renamed to its real name only when every file is complete and flushed, so a
-cut-off copy never looks finished; leftover .partial directories are deleted at the next mount. Before
-the rename every file's SHA-256 is compared with the source's and the sums are written to the segment's
-SHA256SUMS. Every step can be interrupted and redone: a restart at any point converges on the same drive.
+cut-off copy never looks finished; leftover .partial directories are deleted at the next mount. The source
+is hashed as it is copied; before the rename each copy's SHA-256 must match and the sums are written to the
+segment's SHA256SUMS. Every step can be interrupted and redone: a restart at any point converges on the
+same drive.
+
+Parked with nothing to copy, a background check (scrub) re-reads the drive's copies from the SSD itself
+and compares them with their SHA256SUMS, resuming where it stopped (scrub.json) and repeating monthly. A
+bad copy still on the comma is deleted and copied again; one that is not is reported. Copies made before
+checksums existed get their SHA256SUMS from the comma's copy while it still has one.
 
 Copied segment names are appended to synced.txt on the drive. A listed segment is never copied again,
 even after it is pruned. The event marker's journal is mirrored, append-only, to events.jsonl on the
@@ -33,6 +39,7 @@ import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
+from typing import Any
 
 from openpilot.starpilot.system.eventmarker import EVENTS_NAME
 from openpilot.system.loggerd.storage_roots import legacy_segment
@@ -48,6 +55,7 @@ FILESYSTEMS = frozenset({'ext4', 'ext3'})
 MIN_FREE_PCT = 10
 BACKLOG_PAUSE_ONROAD_S = 0.25  # between backlog passes while driving; parked there is no pause
 STALE_S = 30.0                  # a segment with lock files but no growth for this long was abandoned by loggerd
+CHUNK = 1 << 20
 COPY_BUDGET = 32 * 1024 * 1024  # bytes copied per pass, so a backlog never delays status updates or shutdown
 LOW_BATTERY_MARGIN_MV = 200     # stop copying this far above the parked shutdown cutoff
 RATE_WINDOW_S = 15.0           # copy rate is measured over this long
@@ -59,6 +67,8 @@ VOLTAGE_TAU_S = 45.0
 STOCK_CUTOFF_MV = 11800
 MAX_VERIFY_FAILURES = 3        # a segment whose copy fails its checksum this often is skipped until restart
 SUMS_NAME = 'SHA256SUMS'        # per segment on the drive, `sha256sum -c` format
+SCRUB_BUDGET = 64 * 1024 * 1024  # bytes re-read per parked check pass (about one segment)
+SCRUB_REPEAT_S = 30 * 86400     # a finished check of the whole drive is repeated after this long
 PRESERVE_ATTR = 'user.preserve'
 PRESERVE_VALUE = b'1'
 
@@ -102,6 +112,7 @@ def _fsync_path(path: Path, flags: int = os.O_RDONLY) -> None:
 class _Stream:
   inode: int
   copied: int = 0
+  source_hash: Any = field(default_factory=hashlib.sha256)  # of exactly the bytes copied
 
 
 @dataclass
@@ -154,6 +165,8 @@ class Mirror:
     self.events_state_path = root / 'events.offset'
     self._events_state: dict[str, int] = {'ino': 0, 'offset': 0, 'dst': 0}
     self._keep: tuple[int, set[str]] = (-1, set())
+    self.scrub_state_path = root / 'scrub.json'
+    self._scrub: dict[str, Any] = {'cursor': 0, 'finished_at': None, 'bad': [], 'unverifiable': 0}
     self.guard = guard
     self.clock = clock
     self.synced: list[str] = []
@@ -199,6 +212,12 @@ class Mirror:
     elif dst_size < self._events_state['dst']:  # edited by hand: keep what is there
       self._events_state['dst'] = dst_size
     self._save_events_state(self._events_state)
+    try:
+      state = json.loads(self.scrub_state_path.read_text())
+      self._scrub = {'cursor': int(state['cursor']), 'finished_at': state.get('finished_at'),
+                     'bad': [str(b) for b in state.get('bad', [])], 'unverifiable': int(state.get('unverifiable', 0))}
+    except (OSError, ValueError, KeyError, TypeError):
+      self._scrub = {'cursor': 0, 'finished_at': None, 'bad': [], 'unverifiable': 0}
     for entry in os.scandir(self.dst):
       if entry.name.endswith('.partial') and entry.is_dir(follow_symlinks=False):
         shutil.rmtree(entry.path, ignore_errors=True)
@@ -330,17 +349,23 @@ class Mirror:
     if want <= 0:
       return 0
     self._check()
+    # Copy through a buffer, hashing the source bytes on the way: reading the source again later to check the
+    # copy costs a second, mostly uncached read of the comma's storage.
     in_fd = os.open(src_file, os.O_RDONLY)
     try:
       out_fd = os.open(out_path, os.O_WRONLY)
       try:
-        os.lseek(out_fd, stream.copied, os.SEEK_SET)
         done = 0
         while done < want:
-          n = os.sendfile(out_fd, in_fd, stream.copied + done, want - done)
-          if n == 0:
+          data = os.pread(in_fd, min(CHUNK, want - done), stream.copied + done)
+          if not data:
             break
-          done += n
+          view = memoryview(data)
+          while view:
+            n = os.pwrite(out_fd, view, stream.copied + done)
+            view = view[n:]
+            done += n
+          stream.source_hash.update(data)
       finally:
         os.close(out_fd)
     finally:
@@ -354,8 +379,8 @@ class Mirror:
     sums = []
     for file in sorted(files):
       _fsync_path(out_dir / file)
-      digest = sha256(out_dir / file)
-      if digest != sha256(self.src / name / file):
+      digest = sha256(out_dir / file)  # just written, so normally from cache; the parked check reads the SSD
+      if digest != self._streams[(name, file)].source_hash.hexdigest():
         raise CopyMismatch(f'{name}/{file}')
       sums.append(f'{digest}  {file}\n')
     self._check()
@@ -459,6 +484,123 @@ class Mirror:
     if progress.lost:
       log('segments deleted from the comma before they were copied', segments=progress.lost)
     return progress
+
+  # --- parked check (scrub)
+
+  def _save_scrub(self) -> None:
+    self._check()
+    tmp = self.scrub_state_path.with_name('scrub.json.tmp')
+    with open(tmp, 'w') as f:
+      f.write(json.dumps(self._scrub))
+      f.flush()
+      os.fsync(f.fileno())
+    os.replace(tmp, self.scrub_state_path)
+
+  def scrub_due(self, now: float) -> bool:
+    """now is wall time (scrub.json outlives boots)."""
+    if self._scrub['cursor'] < len(self.synced):
+      return True
+    finished = self._scrub['finished_at']
+    return bool(self.synced) and finished is not None and now - float(finished) >= SCRUB_REPEAT_S
+
+  def scrub_progress(self) -> dict[str, int]:
+    return {'checked': min(self._scrub['cursor'], len(self.synced)), 'total': len(self.synced),
+            'bad': len(self._scrub['bad']), 'unverifiable': self._scrub['unverifiable']}
+
+  @staticmethod
+  def _media_sha256(path: Path) -> str:
+    """Hash what the drive holds, not what is cached: drop the file's cached pages first."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+      os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    finally:
+      os.close(fd)
+    return sha256(path)
+
+  def _unsync(self, name: str) -> None:
+    """Forget a copy so it is made again: rewrite synced.txt without it."""
+    self._check()
+    self.synced = [s for s in self.synced if s != name]
+    self._synced_set.discard(name)
+    tmp = self.synced_path.with_name('synced.txt.tmp')
+    with open(tmp, 'w') as f:
+      f.writelines(s + '\n' for s in self.synced)
+      f.flush()
+      os.fsync(f.fileno())
+    os.replace(tmp, self.synced_path)
+    _fsync_path(self.root, os.O_RDONLY | os.O_DIRECTORY)
+
+  def _scrub_segment(self, name: str) -> tuple[str, int]:
+    """('ok' | 'bad' | 'unverifiable' | 'gone', bytes read) for one copied segment."""
+    copy, source = self.dst / name, self.src / name
+    if not copy.is_dir():
+      return 'gone', 0  # pruned
+    sums_path = copy / SUMS_NAME
+    if sums_path.is_file():
+      expected = {}
+      for line in sums_path.read_text().splitlines():
+        digest, _, file = line.partition('  ')
+        expected[file] = digest
+      read = 0
+      for file, digest in expected.items():
+        if not (copy / file).is_file() or self._media_sha256(copy / file) != digest:
+          return 'bad', read
+        read += (copy / file).stat().st_size
+      return 'ok', read
+    # Copied before checksums: check against the comma's copy while it has one, then record the sums.
+    if not source.is_dir():
+      return 'unverifiable', 0
+    files = sorted(f.name for f in copy.iterdir() if f.is_file())
+    source_files = sorted(f.name for f in source.iterdir() if f.is_file() and not f.name.endswith('.lock'))
+    if files != source_files:
+      return 'bad', 0
+    sums, read = [], 0
+    for file in files:
+      digest = self._media_sha256(copy / file)
+      if digest != sha256(source / file):
+        return 'bad', read
+      sums.append(f'{digest}  {file}\n')
+      read += (copy / file).stat().st_size
+    self._check()
+    tmp = copy / (SUMS_NAME + '.tmp')
+    with open(tmp, 'w') as f:
+      f.writelines(sums)
+      f.flush()
+      os.fsync(f.fileno())
+    os.replace(tmp, sums_path)
+    return 'ok', read
+
+  def scrub_step(self, now: float, budget: int = SCRUB_BUDGET) -> dict[str, int]:
+    """Check copies against their sums until budget bytes are re-read; resumable at any point."""
+    self._check()
+    state = self._scrub
+    if state['cursor'] >= len(self.synced):
+      if not self.scrub_due(now):
+        return self.scrub_progress()
+      state.update(cursor=0, finished_at=None, bad=[], unverifiable=0)  # start a new pass
+    read = 0
+    while read < budget and state['cursor'] < len(self.synced):
+      name = self.synced[state['cursor']]
+      result, n = self._scrub_segment(name)
+      read += n
+      if result == 'bad' and (self.src / name).is_dir():
+        log('copy failed its check, copying again', segment=name)
+        self._check()
+        shutil.rmtree(self.dst / name, ignore_errors=True)
+        self._unsync(name)  # the entry at the cursor is gone, so the cursor stays
+      else:
+        if result == 'bad':
+          log('copy failed its check and the comma no longer has it', segment=name)
+          state['bad'].append(name)
+        elif result == 'unverifiable':
+          state['unverifiable'] += 1
+        state['cursor'] += 1
+      self._save_scrub()
+    if state['cursor'] >= len(self.synced) and state['finished_at'] is None:
+      state['finished_at'] = now
+      self._save_scrub()
+      log('drive check finished', **self.scrub_progress())
+    return self.scrub_progress()
 
   # --- space
 
@@ -601,11 +743,14 @@ class Inputs:
 
 class Service:
   def __init__(self, drive: Drive, src: Path, mirror_factory: Callable[..., Mirror] = Mirror,
-               clock: Callable[[], float] = time.monotonic):
+               clock: Callable[[], float] = time.monotonic,
+               wall: Callable[[], float] = time.time):  # noqa: TID251  the monthly check outlives boots
     self.drive = drive
     self.src = src
     self.mirror_factory = mirror_factory
     self.clock = clock
+    self.wall = wall
+    self.scrub: dict[str, int] | None = None
     self.mirror: Mirror | None = None
     self.uuid = ''
     self.fstype = ''
@@ -730,7 +875,8 @@ class Service:
         self._set('busy', 'The drive is in use and could not be unmounted')
       return self.status()
 
-    need = inputs.onroad or self.mirror is None or self.mirror.has_work()
+    need = (inputs.onroad or self.mirror is None or self.mirror.has_work() or
+            self.mirror.scrub_due(self.wall()))
     if not need:
       if self.drive.mounted() and not self._detach():
         self._set('busy', 'The drive is in use and could not be unmounted')
@@ -745,13 +891,18 @@ class Service:
         return self.status()
 
     assert self.mirror is not None
-    full = False
+    full = checking = False
     try:
       self.progress = self.mirror.step()
       self._sample_rate(now, self.progress.copied_bytes)
       if self.progress.completed:
         self.last_copy = self.clock()  # monotonic, like the status timestamp
       full = not self.mirror.prune()
+      self.scrub = self.mirror.scrub_progress()
+      checking = (not inputs.onroad and not self.progress.pending and self.progress.active is None and
+                  self.mirror.scrub_due(self.wall()))
+      if checking:
+        self.scrub = self.mirror.scrub_step(self.wall())
     except DriveGone:
       self._set('error', 'The drive stopped responding')
       self._detach(lazy=True)
@@ -771,6 +922,8 @@ class Service:
       self._set('full', 'The drive is full of bookmarked segments')
     elif self.progress.pending:
       self._set('copying')
+    elif checking and self.mirror.scrub_due(self.wall()):
+      self._set('checking')
     else:
       self._set('up_to_date')
     return self.status()
@@ -799,6 +952,8 @@ class Service:
     """Seconds until the next pass: none through a parked backlog, a little while driving, else a status beat."""
     if self.state == 'copying' and self.progress.pending and self.progress.copied_bytes > 0:
       return BACKLOG_PAUSE_ONROAD_S if self.onroad else 0.0
+    if self.state == 'checking':
+      return 0.0
     return 1.0 if self.busy() else 2.0
 
   def close(self) -> None:
@@ -814,6 +969,8 @@ class Service:
       warnings.append('disconnecting')
     if self.present and self.link_mbps is not None and self.link_mbps < FAST_LINK_MBPS:
       warnings.append('slow_link')
+    if self.present and self.scrub and self.scrub['bad']:
+      warnings.append('check_failed')
     mounted = self.mounted_dev is not None
     rate, eta = self.rate(), self.eta()
     return {
@@ -832,6 +989,7 @@ class Service:
       'rate_bps': round(rate) if rate is not None else None,
       'eta_s': round(eta) if eta is not None else None,
       'link_mbps': self.link_mbps if self.present else None,
+      'scrub': self.scrub if self.present else None,
       'warnings': warnings,
     }
 

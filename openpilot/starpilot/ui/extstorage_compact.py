@@ -85,6 +85,8 @@ class ExternalDriveCompact:
         now = f'{view.speed}, {view.eta}' if view.eta else view.speed
       elif view.title == 'copying':
         now = 'measuring'
+      elif view.title == 'checking copies':
+        now = 'checking copies'
       else:
         now = 'not copying'
       return 'speed', f'{now}\n{view.link} link' if view.link else now

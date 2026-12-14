@@ -101,7 +101,9 @@ def describe(status: dict | None, now: float) -> DriveView:
   space = f'{size(free)} free of {size(total)}' if free is not None and total else ''
   last = status.get('last_copy')
   last_copy = ago(max(0.0, now - float(last))) if last is not None else ''
-  warnings = tuple(WARNING_TEXT[w] for w in status.get('warnings') or () if w in WARNING_TEXT)
+  scrub = status.get('scrub') or {}
+  dynamic = {'check_failed': f"{_plural(int(scrub.get('bad') or 0), 'copy')} failed a check".replace('copys', 'copies')}
+  warnings = tuple({**WARNING_TEXT, **dynamic}[w] for w in status.get('warnings') or () if w in WARNING_TEXT or w in dynamic)
   can_eject = mounted and state not in ('ejected', 'ejecting')
   copying = state == 'copying'
   rate = speed(status.get('rate_bps')) if copying else ''
@@ -124,6 +126,8 @@ def describe(status: dict | None, now: float) -> DriveView:
     return view(OK, 'safe to unplug', 'everything is copied')
   if state == 'ejected':
     return view(OK, 'safe to unplug', 'ejected. unplug it, then plug it back in to use it again')
+  if state == 'checking':
+    return view(BUSY, 'checking copies', f"{scrub.get('checked', 0)} of {scrub.get('total', 0)} segments")
   if state == 'ejecting':
     return view(BUSY, 'ejecting', 'finishing writes')
   if state == 'low_battery':
